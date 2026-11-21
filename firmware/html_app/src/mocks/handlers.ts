@@ -22,7 +22,7 @@ let nodeConfigs: NodeConfig[] = [
   // Metered by a plug, and linked to the bridged dishwasher for its program and phase.
   { id: 'node_12', x: 260, y: 80, settings: { name: 'Dishwasher', label: 'Dishwasher', type: 'appliance', nodeId: 20002, endpointId: 1,
     device: { nodeId: 50001, endpointId: 3, deviceType: 0x0075, label: 'Bosch Dishwasher' } } },
-  { id: 'node_13', x: 260, y: 200, settings: { name: 'Kettle', label: 'Kettle', type: 'appliance', nodeId: 20003, endpointId: 1 } },
+  { id: 'node_13', x: 260, y: 200, settings: { name: 'Kettle', label: 'Kettle', type: 'appliance', nodeId: 20003, endpointId: 1, excludeFromLearning: true } },
   { id: 'tariff', x: -220, y: 120, settings: { label: 'Energy Tariff', type: 'tariff', nodeId: 40001, endpointId: 1 } },
 ]
 let edgeConfigs: EdgeConfig[] = [
@@ -140,7 +140,8 @@ function mockProfiles() {
       energy_wh_per_day: days ? (runs * whPerRun) / days : 0,
     }))
   // node_11 (Oven) and node_12 (Dishwasher, 7.5 W standby) have learned profiles;
-  // node_13 (Kettle) idles at 0 W so its standby is 0; node_42 is still learning.
+  // node_13 (Kettle) idles at 0 W so its standby is 0 and is excluded from learning;
+  // node_42 is still learning.
   return [
     {
       graph_id: 'node_11',
@@ -166,12 +167,22 @@ function mockProfiles() {
         { id: 1, name: 'Quick 45°', runs: 3, avg_program_power_w: 1490, std_program_power_w: 80, avg_program_len_min: 35,  std_program_len_min: 3, energy_wh: 870,  weekday_runs: [0, 0, 1, 0, 0, 1, 1] },
       ],
     },
-    { graph_id: 'node_13', trained: true, standby_w: 0, avg_program_power_w: 2900, std_program_power_w: 60, avg_program_len_min: 4, std_program_len_min: 1, program_count: 40, days_with_data: 26, trained_unix: Math.floor(Date.now() / 1000) - 3600, window_days: 30, weekdays: weekdays([[4, 5], [4, 5], [4, 6], [4, 5], [3, 4], [4, 8], [3, 7]], 190) },
+    { graph_id: 'node_13', excluded_from_learning: true, trained: true, standby_w: 0, avg_program_power_w: 2900, std_program_power_w: 60, avg_program_len_min: 4, std_program_len_min: 1, program_count: 40, days_with_data: 26, trained_unix: Math.floor(Date.now() / 1000) - 3600, window_days: 30, weekdays: weekdays([[4, 5], [4, 5], [4, 6], [4, 5], [3, 4], [4, 8], [3, 7]], 190) },
     {
       graph_id: 'node_42',
       trained: false,
     },
   ]
+}
+
+// First-run states for trying the configuration-driven tabs: load the app with
+// ?mock=empty (nothing commissioned or wired) or ?mock=unwired (devices
+// commissioned, nothing assigned yet). The seed above is used otherwise.
+const mockSeed = new URLSearchParams(window.location.search).get('mock')
+if (mockSeed === 'empty' || mockSeed === 'unwired') {
+  nodeConfigs = nodeConfigs.filter(n => n.id === 'consumer_unit')
+  edgeConfigs = []
+  if (mockSeed === 'empty') devices = []
 }
 
 const powerWs = ws.link('ws://*/ws')
@@ -599,6 +610,84 @@ export const handlers = [
     return HttpResponse.json({ nodes: streams, days: result, ...currency })
   }),
 
+  // Live cost, priced like the daily cost: import x current slot price, shared
+  // across the loads by their share of consumption.
+  http.get('/api/cost/now', () => {
+    const loadIds = edgeConfigs
+      .filter(e => e.source === 'consumer_unit' && e.sourceHandle !== 'tariff')
+      .map(e => e.target)
+    const loads = nodeConfigs
+      .filter(n => loadIds.includes(n.id) && n.settings.type === 'appliance')
+      .map((n, i) => ({ id: n.id, name: (n.settings.name ?? n.settings.label ?? n.id) as string, power_w: [1850, 12, 0, 640][i % 4] }))
+    const loadsSum = loads.reduce((a, l) => a + l.power_w, 0)
+    const consumption = loadsSum + 420
+    const solar = 900, battery = 300
+    const importW = Math.max(0, consumption - solar - battery)
+    const now = new Date()
+    const priced = nodeConfigs.some(n => n.id === 'tariff')
+    const price = mockTariffPrice(Math.floor((now.getHours() * 60 + now.getMinutes()) / 15)) / 1e5
+    // The battery holds mostly off-peak charge (7.5p/kWh, grossed up for losses), 40% solar.
+    const batteryPrice = 0.075 / 0.9 * 0.6
+    const rate = importW / 1000 * price + battery / 1000 * batteryPrice
+    const share = (w: number) => (priced ? { cost_per_hour: rate * w / consumption } : {})
+    return HttpResponse.json({
+      available: true, complete: true, priced,
+      ...(priced ? {
+        currency: 826, price, cost_per_hour: rate, effective_price: rate / (consumption / 1000),
+        battery_price: batteryPrice, battery_charge_cost_per_hour: 0,
+      } : {}),
+      consumption_w: consumption, import_w: importW, export_w: 0,
+      sources_w: { grid: importW, solar, battery },
+      loads: loads.map(l => ({ ...l, ...share(l.power_w) })),
+      unmonitored: { power_w: consumption - loadsSum, ...share(consumption - loadsSum) },
+    })
+  }),
+
+  // Today's use and cost per 15-minute slot, from a simulated battery. It charges
+  // off-peak overnight, then covers the house at what that charge cost (solar
+  // helps at midday, free) until it is empty, after which the house pays the tariff.
+  http.get('/api/cost/slots', () => {
+    const priced = nodeConfigs.some(n => n.id === 'tariff')
+    const now = new Date()
+    const nowSlot = Math.floor((now.getHours() * 60 + now.getMinutes()) / 15)
+    const ROUND_TRIP = 0.9
+    const CHARGE_KW = 3
+    let held = 0      // kWh the battery can deliver
+    let heldCost = 0  // what that energy cost
+    const slots = Array.from({ length: 96 }, (_, i) => {
+      // PV: a bell from 07:00 to 17:00 peaking at 3.2 kW (0.8 kWh a slot).
+      const pv = i >= 28 && i < 68 ? 0.8 * Math.sin(((i - 28) / 40) * Math.PI) : 0
+      if (i > nowSlot) return { kwh: 0, cost: 0, solar_kwh: 0, soc: undefined }
+      const kwh = 0.2 + 0.1 * Math.sin(i / 7) ** 2
+      const tariff = mockTariffPrice(i) / 1e5
+      const offPeak = i >= 2 && i < 22 // 00:30-05:30
+      if (offPeak) {
+        // Charge at the off-peak rate; the house runs from the grid meanwhile.
+        const inKwh = Math.min(CHARGE_KW / 4, (9 - held) / ROUND_TRIP)
+        held += inKwh * ROUND_TRIP
+        heldCost += inKwh * tariff
+        return { kwh, cost: kwh * tariff, solar_kwh: pv, soc: 10 + (held / 9) * 90 }
+      }
+      const solar = i >= 36 && i < 60 ? kwh * 0.4 : 0 // 09:00-15:00, free
+      const fromBattery = Math.min(kwh - solar, held)
+      const batteryPrice = held > 0 ? heldCost / held : 0
+      held -= fromBattery
+      heldCost -= fromBattery * batteryPrice
+      const fromGrid = kwh - solar - fromBattery
+      return { kwh, cost: fromBattery * batteryPrice + fromGrid * tariff, solar_kwh: pv, soc: 10 + (held / 9) * 90 }
+    })
+    return HttpResponse.json({
+      date: now.toISOString().slice(0, 10), building: false, priced,
+      ...(priced ? { currency: 826 } : {}),
+      slots: slots.map(s => ({
+        kwh: +s.kwh.toFixed(4),
+        ...(priced ? { cost: +s.cost.toFixed(5) } : {}),
+        solar_kwh: +s.solar_kwh.toFixed(4),
+        ...(s.soc !== undefined ? { soc_pct: Math.round(s.soc * 2) / 2 } : {}),
+      })),
+    })
+  }),
+
   // Origin of the energy held in the battery, from the firmware's ledger.
   http.get('/api/battery/source', () => {
     return HttpResponse.json({ known: true, solar_pct: 62, grid_pct: 38 })
@@ -649,6 +738,9 @@ export const handlers = [
       existing.x = nodeX; existing.y = nodeY; existing.settings = settings
     } else {
       nodeConfigs.push({ id: nodeId, x: nodeX, y: nodeY, settings })
+    }
+    if (!edgeConfigs.some(e => e.id === edgeId)) {
+      edgeConfigs.push({ id: edgeId, source: nodeId, sourceHandle: 'power-out', target: 'consumer_unit', targetHandle: 'grid' })
     }
     return HttpResponse.json({
       node: { id: nodeId, x: nodeX, y: nodeY, settings },

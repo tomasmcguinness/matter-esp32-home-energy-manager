@@ -1,12 +1,13 @@
 import { ReactFlow, ReactFlowProvider, useNodeConnections, useEdges, Background, BackgroundVariant, useNodesState, useEdgesState, type Node, type Edge, type EdgeChange, type ReactFlowInstance, type Viewport, addEdge, useReactFlow, Handle, Position } from '@xyflow/react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { PowerFlowEdge } from './PowerFlowEdge'
 import { GridModal } from './GridModal'
 import { AddLoadModal, type AddedLoad } from './AddLoadModal'
 import { EditNodeModal, type NodeSettings } from './EditNodeModal'
 import { useWebSocket, type WsMessage } from './useWebSocket'
 import { DnDProvider, useDnD } from './DnDContext';
-import { fmtMoney, fmtUnitPrice, useCurrentPrice } from './tariff'
+import { fmtMoney, fmtRate, fmtUnitPrice, useCurrentPrice, useLiveCost, type LiveCost } from './tariff'
+import { useSetup } from './setup'
 
 const edgeTypes = { powerFlow: PowerFlowEdge }
 
@@ -134,7 +135,24 @@ function ImportCost({ powerMw }: { powerMw?: number }) {
   )
 }
 
-function DeviceNode({ data }: { data: DeviceNodeData }) {
+// The live cost (GET /api/cost/now), polled once for the whole canvas.
+const LiveCostContext = createContext<LiveCost | null>(null)
+
+// What a load on the consumer unit is costing right now: its share of the grid
+// import cost, by its share of consumption. Nothing for nodes that are not loads
+// or while the current slot is unpriced.
+function LoadCost({ graphId }: { graphId: string }) {
+  const live = useContext(LiveCostContext)
+  const load = live?.priced ? live.loads?.find(l => l.id === graphId) : undefined
+  if (load?.cost_per_hour === undefined) return null
+  return (
+    <>
+      <span style={{ color: '#94a3b8' }}>Cost</span><span style={{ textAlign: 'right' }}>{fmtRate(load.cost_per_hour, live?.currency)}</span>
+    </>
+  )
+}
+
+function DeviceNode({ id, data }: { id: string; data: DeviceNodeData }) {
   const badge = data.status && data.status !== 'running' ? STATUS_BADGE[data.status] : null
   // The handle is the role: a meter feeding the consumer unit's grid handle is the grid meter.
   const isGrid = useNodeConnections({ handleType: 'source', handleId: 'power-out' })
@@ -159,7 +177,7 @@ function DeviceNode({ data }: { data: DeviceNodeData }) {
         <span style={{ color: '#94a3b8' }}>V</span><span style={{textAlign: 'right'}}>{fmt(data.power?.voltage, 'V')}</span>
         <span style={{ color: '#94a3b8' }}>I</span><span style={{textAlign: 'right'}}>{fmt(data.power?.current, 'A')}</span>
         <span style={{ color: '#94a3b8' }}>P</span><span style={{textAlign: 'right'}}>{fmt(data.power?.power, 'W')}</span>
-        {isGrid && <ImportCost powerMw={data.power?.power} />}
+        {isGrid ? <ImportCost powerMw={data.power?.power} /> : <LoadCost graphId={id} />}
       </div>
       {data.appliance && (
         <div style={{ padding: '3px 10px', borderTop: '1px solid #e2e8f0', fontSize: 11, color: '#475569', whiteSpace: 'nowrap' }}>
@@ -660,6 +678,21 @@ function editSettings(node: Node): NodeSettings {
 function Topology() {
   const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes)
   const [edges, setEdges, onEdgesChangeBase] = useEdgesState(initialEdges)
+
+  // Wiring decides which tabs are shown. Edges are re-set on every power update,
+  // so watch only the set of edge ids, and wait for the saves to land first.
+  const { refresh: refreshSetup } = useSetup()
+  const edgeKey = edges.map(e => e.id).sort().join('|')
+  const lastEdgeKey = useRef<string | null>(null)
+  useEffect(() => {
+    if (lastEdgeKey.current === null || lastEdgeKey.current === edgeKey) {
+      lastEdgeKey.current = edgeKey
+      return
+    }
+    lastEdgeKey.current = edgeKey
+    const t = setTimeout(refreshSetup, 1000)
+    return () => clearTimeout(t)
+  }, [edgeKey, refreshSetup])
   const [gridModalOpen, setGridModalOpen] = useState(false)
   const [editNode, setEditNode] = useState<Node | null>(null)
   const [nodeMenu, setNodeMenu] = useState<{ node: Node; x: number; y: number } | null>(null)
@@ -695,6 +728,7 @@ function Topology() {
       const d = msg.data as { productName?: string; vendorName?: string }
       const name = [d.vendorName, d.productName].filter(Boolean).join(' ')
       addToast(`New device commissioned: ${name || 'Unknown device'}`)
+      refreshSetup()
       return
     }
 
@@ -761,7 +795,7 @@ function Topology() {
         }), subCuIds))
       }
     }
-  }, [addToast, setNodes, setEdges, getNodes])
+  }, [addToast, setNodes, setEdges, getNodes, refreshSetup])
 
   const wsState = useWebSocket(handleWsMessage)
 
@@ -1235,10 +1269,17 @@ function Topology() {
   )
 }
 
+function LiveCostProvider({ children }: { children: ReactNode }) {
+  const live = useLiveCost()
+  return <LiveCostContext.Provider value={live}>{children}</LiveCostContext.Provider>
+}
+
 export default () => (
   <ReactFlowProvider>
     <DnDProvider>
-      <Topology />
+      <LiveCostProvider>
+        <Topology />
+      </LiveCostProvider>
     </DnDProvider>
   </ReactFlowProvider>
 );

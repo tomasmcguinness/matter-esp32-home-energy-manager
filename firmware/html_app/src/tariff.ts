@@ -25,17 +25,19 @@ const ISO_4217: Record<number, string> = {
 
 // Format an amount in major currency units, e.g. £1.23. Unknown or missing
 // currencies fall back to a plain number.
-export function fmtMoney(amount: number, currency?: number, fractionDigits = 2): string {
+export function fmtMoney(amount: number, currency?: number, minDigits = 2, maxDigits = minDigits): string {
   const code = currency !== undefined ? ISO_4217[currency] : undefined
   if (code) {
     try {
       return new Intl.NumberFormat(undefined, {
         style: 'currency', currency: code,
-        minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits,
+        minimumFractionDigits: minDigits, maximumFractionDigits: maxDigits,
       }).format(amount)
     } catch { /* fall through */ }
   }
-  return amount.toFixed(fractionDigits)
+  return new Intl.NumberFormat(undefined, {
+    useGrouping: false, minimumFractionDigits: minDigits, maximumFractionDigits: maxDigits,
+  }).format(amount)
 }
 
 // Price per kWh for a slot in major currency units, or null when unpriced.
@@ -45,9 +47,11 @@ export function slotPrice(day: TariffDay, slot: number): number | null {
   return v / Math.pow(10, day.decimals ?? 0)
 }
 
-// Enough precision to show pence/cents on per-kWh prices (e.g. £0.245).
+// Per-kWh prices are shown exactly as the provider sent them (e.g. £0.3496), never
+// rounded: at least 2 decimals, and as many more as the value has. The cap of 6
+// only trims floating-point noise from dividing by 10^decimals.
 export function fmtUnitPrice(price: number, currency?: number): string {
-  return `${fmtMoney(price, currency, Math.abs(price) < 1 ? 3 : 2)}/kWh`
+  return `${fmtMoney(price, currency, 2, 6)}/kWh`
 }
 
 export function currentSlot(now = new Date()): number {
@@ -78,4 +82,81 @@ export function useCurrentPrice(): { price: number | null; currency?: number } {
   }, [])
 
   return { price: day ? slotPrice(day, slot) : null, currency: day?.currency }
+}
+
+// What the house is drawing right now and what it costs (GET /api/cost/now).
+// Priced like the daily cost: import the house uses costs the current slot's
+// price, battery output costs what its grid charge cost (solar is free), and the
+// total is shared across loads by their share of consumption. Money is in major
+// units; the price/cost fields are absent when the current slot is unpriced.
+export type LiveCost = {
+  available: boolean // false without a live grid reading
+  complete?: boolean // false when a stream has no reading yet
+  priced?: boolean
+  currency?: number
+  price?: number
+  consumption_w?: number
+  import_w?: number
+  export_w?: number
+  sources_w?: { grid: number; solar: number; battery: number }
+  cost_per_hour?: number
+  effective_price?: number // cost per kWh consumed; absent when nothing is drawn
+  battery_price?: number // per kWh the battery delivers, from what its grid charge cost
+  battery_charge_cost_per_hour?: number // import going into the battery, paid when it is used
+  loads?: { id: string; name: string; power_w?: number; cost_per_hour?: number }[]
+  unmonitored?: { power_w: number; cost_per_hour?: number }
+}
+
+// The live cost, polled every `intervalMs` (default 10 s). null until loaded.
+export function useLiveCost(intervalMs = 10 * 1000): LiveCost | null {
+  const [cost, setCost] = useState<LiveCost | null>(null)
+
+  useEffect(() => {
+    const load = () => {
+      fetch('/api/cost/now')
+        .then(r => r.ok ? r.json() : Promise.reject())
+        .then((d: LiveCost) => setCost(d))
+        .catch(() => { })
+    }
+    load()
+    const timer = setInterval(load, intervalMs)
+    return () => clearInterval(timer)
+  }, [intervalMs])
+
+  return cost
+}
+
+// A cost rate such as £0.12/h. Rates under 1 major unit get a third decimal so
+// small loads don't all read £0.00/h.
+export function fmtRate(perHour: number, currency?: number): string {
+  return `${fmtMoney(perHour, currency, 2, perHour !== 0 && Math.abs(perHour) < 1 ? 3 : 2)}/h`
+}
+
+// Today per 15-minute slot (GET /api/cost/slots): energy used and its cost,
+// priced like the daily cost (cost absent where the tariff has no price), PV
+// generation, and the battery's state of charge (absent without a SoC log).
+export type CostSlots = {
+  date: string
+  building: boolean
+  priced?: boolean
+  currency?: number
+  slots?: { kwh: number; cost?: number; solar_kwh: number; soc_pct?: number }[]
+}
+
+// Today's per-slot cost, refreshed every 5 minutes (the HEM recomputes it on
+// the same cadence). null until loaded.
+export function useCostSlots(): CostSlots | null {
+  const [data, setData] = useState<CostSlots | null>(null)
+  useEffect(() => {
+    const load = () => {
+      fetch('/api/cost/slots')
+        .then(r => r.ok ? r.json() : Promise.reject())
+        .then((d: CostSlots) => setData(d))
+        .catch(() => { })
+    }
+    load()
+    const timer = setInterval(load, 5 * 60 * 1000)
+    return () => clearInterval(timer)
+  }, [])
+  return data
 }

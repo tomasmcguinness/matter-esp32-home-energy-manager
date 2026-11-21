@@ -22,6 +22,8 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "cJSON.h"
@@ -62,10 +64,18 @@ static std::vector<stream_t> s_streams;
 static esp_timer_handle_t    s_sample_timer;
 static esp_timer_handle_t    s_flush_timer;
 static esp_timer_handle_t    s_daily_timer;
+static SemaphoreHandle_t     s_compute_mutex; // serialises the worker and recompute_from
+static SemaphoreHandle_t     s_hist_mutex;    // guards the usage history rows
+static TaskHandle_t          s_hist_task;
 
+#define HIST_TASK_STACK    8192
+#define HIST_TASK_PRIO     3            // below the web server: this is background work
+#define HIST_BIT_MIDNIGHT  (1 << 0)
+#define HIST_BIT_REFRESH   (1 << 1)
+
+static void history_task(void *arg);
 static void schedule_midnight_rollup(void);
-static void cost_day_cached(const char *date, bool allow_cache_write);
-static void split_day_cached(const char *date);
+static void day_cached(const char *date);
 
 // Copy a node/date token into out only if it is filesystem-safe ([A-Za-z0-9_-],
 // length 1..32). Blocks '/', '.' and anything that could escape /sdcard.
@@ -295,7 +305,9 @@ static void on_flush_timer(void *arg)
     refresh_streams();
 }
 
-static void on_midnight_timer(void *arg)
+// Runs on the history worker, so it cannot interleave with a history refresh and
+// the SD work does not hold up the sample and flush timers.
+static void run_midnight_job(void)
 {
     time_t now = time(NULL);
     struct tm tm_info;
@@ -316,11 +328,17 @@ static void on_midnight_timer(void *arg)
     // Roll up yesterday's per-minute data to hourly, for both the per-node
     // streams and the grid, then build tomorrow's consumption forecast from the
     // freshly-rolled grid-hourly history.
+    xSemaphoreTake(s_compute_mutex, portMAX_DELAY);
     node_power_logger_rollup_hourly(yesterday);
     power_logger_rollup_hourly(yesterday);
-    cost_day_cached(yesterday, true); // freeze yesterday's cost while the minute files are fresh
-    split_day_cached(yesterday);      // ...and its solar/grid split, carrying the battery ledger on
+    day_cached(yesterday); // freeze yesterday's split and cost, carrying the battery ledger on
     consumption_forecast_compute(tomorrow);
+    xSemaphoreGive(s_compute_mutex);
+}
+
+static void on_midnight_timer(void *arg)
+{
+    xTaskNotify(s_hist_task, HIST_BIT_MIDNIGHT, eSetBits);
     schedule_midnight_rollup();
 }
 
@@ -342,7 +360,9 @@ static void schedule_midnight_rollup(void)
 esp_err_t node_power_logger_init(void)
 {
     s_mutex = xSemaphoreCreateMutex();
-    if (!s_mutex)
+    s_compute_mutex = xSemaphoreCreateMutex();
+    s_hist_mutex = xSemaphoreCreateMutex();
+    if (!s_mutex || !s_compute_mutex || !s_hist_mutex)
         return ESP_ERR_NO_MEM;
 
     refresh_streams();
@@ -374,6 +394,10 @@ esp_err_t node_power_logger_init(void)
     };
     err = esp_timer_create(&daily_args, &s_daily_timer);
     if (err != ESP_OK) return err;
+
+    if (xTaskCreate(history_task, "usage_history", HIST_TASK_STACK, NULL, HIST_TASK_PRIO, &s_hist_task) != pdPASS)
+        return ESP_ERR_NO_MEM;
+
     schedule_midnight_rollup();
 
     return ESP_OK;
@@ -560,6 +584,16 @@ static inline int32_t supplied_mw(int32_t raw_mw) { return -raw_mw; }
 
 struct stream_info_t { std::string graph_id; const char *role; bool is_grid; };
 
+bool node_power_logger_has_role(const char *role)
+{
+    bool found = false;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    for (const auto &s : s_streams)
+        if (strcmp(s.role, role) == 0) { found = true; break; }
+    xSemaphoreGive(s_mutex);
+    return found;
+}
+
 static std::vector<stream_info_t> snapshot_streams(void)
 {
     std::vector<stream_info_t> streams;
@@ -595,79 +629,12 @@ struct day_cost_t {
     std::vector<std::pair<std::string, double>> cost; // graph id (or UNMONITORED_KEY) -> money units
 };
 
+// Bump when the way a day is costed changes, so cached costs are recomputed.
+// 2: battery discharge carries the price of the grid charge it holds.
+static constexpr int kCostModel = 2;
+
 static const char *UNMONITORED_KEY = "__unmonitored";
 
-// Cost one day from its minute files and resolved tariff. The bill only charges
-// grid import, so each minute costs max(grid, 0) kWh x that slot's price; that
-// cost is then shared across the appliances and the unmonitored remainder in
-// proportion to their share of the minute's consumption (grid + solar). The
-// per-device costs therefore add up to the import cost, and solar-covered
-// consumption is free. Returns false when there is no tariff or grid data.
-static bool compute_day_cost(const char *date, const std::vector<stream_info_t> &streams, day_cost_t &out)
-{
-    tariff_day_t tariff;
-    if (!tariff_load_day(date, &tariff)) return false;
-
-    struct tm tm_day = {};
-    if (sscanf(date, "%d-%d-%d", &tm_day.tm_year, &tm_day.tm_mon, &tm_day.tm_mday) != 3) return false;
-    tm_day.tm_year -= 1900;
-    tm_day.tm_mon  -= 1;
-    tm_day.tm_isdst = -1;
-    time_t day_start = mktime(&tm_day);
-
-    char path[96];
-    std::vector<int32_t> grid, solar(kMaxDayMinutes, 0), tmp;
-    snprintf(path, sizeof(path), "%s/grid-%s", SD_BASE, date);
-    if (!load_minutes(path, day_start, grid)) return false;
-
-    std::vector<std::pair<std::string, std::vector<int32_t>>> loads;
-    for (const auto &s : streams) {
-        if (s.is_grid || strcmp(s.role, "battery") == 0) continue; // the battery is not a load
-        snprintf(path, sizeof(path), "%s/node-%s-%s", SD_BASE, s.graph_id.c_str(), date);
-        if (!load_minutes(path, day_start, tmp)) tmp.assign(kMaxDayMinutes, 0);
-        if (strcmp(s.role, "solar") == 0) {
-            for (int i = 0; i < kMaxDayMinutes; i++) solar[i] += supplied_mw(tmp[i]);
-        } else {
-            loads.emplace_back(s.graph_id, tmp);
-        }
-    }
-
-    std::vector<double> load_cost(loads.size(), 0.0);
-    double unmonitored_cost = 0.0;
-
-    for (int i = 0; i < kMaxDayMinutes; i++) {
-        if (grid[i] <= 0) continue; // exporting or idle: nothing bought this minute
-
-        time_t t = day_start + (time_t)i * 60;
-        struct tm lt;
-        localtime_r(&t, &lt);
-        int slot = (lt.tm_hour * 60 + lt.tm_min) / TARIFF_SLOT_MINUTES;
-        if (slot < 0 || slot >= TARIFF_SLOTS || tariff.price[slot] == TARIFF_NO_PRICE) continue;
-
-        double minute_cost = (grid[i] / 60.0 / 1e6) * (double)tariff.price[slot];
-
-        double total = (double)grid[i] + (double)solar[i];
-        double loads_sum = 0.0;
-        for (const auto &l : loads) loads_sum += l.second[i] > 0 ? l.second[i] : 0;
-        if (loads_sum > total) total = loads_sum; // metering disagreement: never negative remainder
-        if (total <= 0) {
-            unmonitored_cost += minute_cost;
-            continue;
-        }
-        for (size_t k = 0; k < loads.size(); k++) {
-            int32_t v = loads[k].second[i];
-            if (v > 0) load_cost[k] += minute_cost * (v / total);
-        }
-        unmonitored_cost += minute_cost * ((total - loads_sum) / total);
-    }
-
-    out.currency = tariff.currency;
-    out.decimals = tariff.decimals;
-    out.cost.clear();
-    for (size_t k = 0; k < loads.size(); k++) out.cost.emplace_back(loads[k].first, load_cost[k]);
-    out.cost.emplace_back(UNMONITORED_KEY, unmonitored_cost);
-    return true;
-}
 
 static void cost_path(const char *date, char *buf, size_t len)
 {
@@ -694,7 +661,9 @@ static bool read_cost_cache(const char *date, day_cost_t &out)
     cJSON *cur  = cJSON_GetObjectItemCaseSensitive(root, "currency");
     cJSON *dec  = cJSON_GetObjectItemCaseSensitive(root, "decimals");
     cJSON *cost = cJSON_GetObjectItemCaseSensitive(root, "cost");
-    bool ok = cJSON_IsNumber(cur) && cJSON_IsNumber(dec) && cJSON_IsObject(cost);
+    cJSON *model = cJSON_GetObjectItemCaseSensitive(root, "model");
+    bool ok = cJSON_IsNumber(cur) && cJSON_IsNumber(dec) && cJSON_IsObject(cost) &&
+              cJSON_IsNumber(model) && (int)model->valuedouble == kCostModel;
     if (ok) {
         out.currency = (uint16_t)cur->valuedouble;
         out.decimals = (uint8_t)dec->valuedouble;
@@ -710,6 +679,7 @@ static bool read_cost_cache(const char *date, day_cost_t &out)
 static void write_cost_cache(const char *date, const day_cost_t &dc)
 {
     cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "model", kCostModel);
     cJSON_AddNumberToObject(root, "currency", dc.currency);
     cJSON_AddNumberToObject(root, "decimals", dc.decimals);
     cJSON *cost = cJSON_AddObjectToObject(root, "cost");
@@ -728,28 +698,17 @@ static void write_cost_cache(const char *date, const day_cost_t &dc)
     free(json);
 }
 
-// A finished day's minute files and tariff never change, so its cost is
-// computed once and cached. Today is always computed live and never cached.
-static bool day_cost(const char *date, bool is_today, const std::vector<stream_info_t> &streams,
-                     day_cost_t &out, bool allow_cache_write)
-{
-    if (!is_today && read_cost_cache(date, out)) return true;
-    if (!compute_day_cost(date, streams, out)) return false;
-    if (!is_today && allow_cache_write) write_cost_cache(date, out);
-    return true;
-}
 
-static void cost_day_cached(const char *date, bool allow_cache_write)
-{
-    day_cost_t dc;
-    day_cost(date, false, snapshot_streams(), dc, allow_cache_write);
-}
-
-// ---- Solar vs grid energy split ---------------------------------------------
+// ---- Solar vs grid energy split, and cost --------------------------------------
 // Each minute, house consumption (grid + inverter AC output) is supplied by grid
 // import, PV directly, and battery discharge. Every load (and the unmonitored
-// remainder) takes the same mix, in proportion to its draw, like the cost split
-// above. Battery discharge is solar or grid according to where the energy it
+// remainder) takes the same mix, in proportion to its draw.
+//
+// The same pass prices the day when it has a tariff. Grid import used by the
+// house costs that slot's price. Import that charges the battery is not charged
+// to the loads running then: the ledger keeps it as the cost of the grid energy
+// the battery holds, and the loads pay it when that energy is discharged. Solar,
+// used directly or from the battery, is free. Battery discharge is solar or grid according to where the energy it
 // holds came from, tracked by a ledger carried from day to day. Files hold the
 // raw Matter sign, so the inverter and battery are converted with supplied_mw().
 // The inverter AC output is assumed to net battery flow (DC-coupled hybrid
@@ -761,20 +720,59 @@ static void cost_day_cached(const char *date, bool allow_cache_write)
 // the usable charge above the reserve, in half-percent units (`soc`), so it
 // cannot drift from what the battery really holds; on older days it is Wh
 // integrated from the battery's power.
+//
+// The grid energy charged in that the battery still holds is tracked as kWh in
+// (`gk`) and what it cost (`gc`, major currency units, so it survives a tariff
+// changing its decimals). Only charge in a priced slot is counted, so gc / gk is
+// the average price paid per kWh of grid charge. Both shrink in proportion as the
+// battery discharges, so that price only moves when the battery charges.
 struct battery_ledger_t {
     double e_wh  = 0.0;
     double f     = 0.0;
     bool   known = false;
     bool   soc   = false; // e_wh is usable state of charge, not Wh
+    double gk    = 0.0;   // kWh of priced grid charge held
+    double gc    = 0.0;   // what that charge cost, major currency units
 };
 
 struct day_split_t {
     // graph id (or UNMONITORED_KEY) -> (solar Wh, grid Wh)
     std::vector<std::pair<std::string, std::pair<double, double>>> wh;
     battery_ledger_t end;
+    bool       priced = false; // the day has a tariff, so `cost` is filled
+    day_cost_t cost;
+};
+
+// One 15-minute tariff slot: energy used and its cost (major currency units),
+// PV generation, and the battery's last state-of-charge reading.
+struct slot_cost_t {
+    double  kwh      = 0.0;
+    double  cost     = 0.0;
+    bool    priced   = false;
+    double  pv_kwh   = 0.0;
+    int32_t soc_half = -1; // half-percent, -1 = no reading in the slot
 };
 
 static constexpr double kBatteryRoundTrip = 0.9;
+
+// The lowest price in a day's tariff (major units), or -1 when nothing is priced.
+// Battery energy of unknown origin is assumed to have been charged at it.
+static double cheapest_price(const tariff_day_t &t)
+{
+    int64_t lo = TARIFF_NO_PRICE;
+    for (int i = 0; i < TARIFF_SLOTS; i++)
+        if (t.price[i] != TARIFF_NO_PRICE && (lo == TARIFF_NO_PRICE || t.price[i] < lo)) lo = t.price[i];
+    return lo == TARIFF_NO_PRICE ? -1.0 : (double)lo / pow(10.0, t.decimals);
+}
+
+// Price per kWh delivered of the grid energy the battery holds: what was paid
+// per kWh charged, grossed up for round-trip losses. `fallback` (per kWh
+// charged) is used when no priced charge is held.
+static double battery_grid_price(const battery_ledger_t &L, double fallback)
+{
+    double in = L.gk > 1e-6 ? L.gc / L.gk : fallback;
+    return in / kBatteryRoundTrip;
+}
 // The inverter never discharges below this, so charge under it is not counted.
 static constexpr int32_t kBatteryReserveHalfPct = 20; // 10 %
 
@@ -792,10 +790,18 @@ static bool local_day_start(const char *date, time_t *out)
 
 static bool compute_day_split(const char *date, const std::vector<stream_info_t> &streams,
                               const battery_ledger_t &start, day_split_t &out,
-                              std::vector<battery_ledger_t> *hourly = nullptr)
+                              std::vector<battery_ledger_t> *hourly = nullptr,
+                              std::vector<slot_cost_t> *slots = nullptr)
 {
     time_t day_start;
     if (!local_day_start(date, &day_start)) return false;
+
+    tariff_day_t tariff;
+    bool priced = tariff_load_day(date, &tariff);
+    double scale    = priced ? pow(10.0, tariff.decimals) : 1.0;
+    double cheapest = priced ? cheapest_price(tariff) : -1.0;
+    if (cheapest < 0) cheapest = 0.0;
+    if (slots) slots->assign(TARIFF_SLOTS, slot_cost_t{});
 
     char path[96];
     std::vector<int32_t> grid, inv(kMaxDayMinutes, 0), bat(kMaxDayMinutes, 0), soc, tmp;
@@ -820,15 +826,26 @@ static bool compute_day_split(const char *date, const std::vector<stream_info_t>
     }
 
     std::vector<double> load_solar(loads.size(), 0.0), load_grid(loads.size(), 0.0);
-    double un_solar = 0.0, un_grid = 0.0;
+    std::vector<double> load_cost(loads.size(), 0.0);
+    double un_solar = 0.0, un_grid = 0.0, un_cost = 0.0;
     battery_ledger_t L = start;
     // A ledger in Wh is re-based onto the first state-of-charge reading, keeping
     // its mix. The reverse has no conversion, so the history is dropped.
     bool rebase = have_soc && !L.soc;
     if (!have_soc && L.soc) L = battery_ledger_t{};
     double pend_s = 0.0, pend_g = 0.0; // charge since the last state-of-charge step
+    double pend_gk = 0.0, pend_gc = 0.0; // ...its priced grid part, kWh and cost
 
     for (int i = 0; i < kMaxDayMinutes; i++) {
+        // This minute's tariff slot and price (major units per kWh).
+        time_t t = day_start + (time_t)i * 60;
+        struct tm lt;
+        localtime_r(&t, &lt);
+        int slot = (lt.tm_hour * 60 + lt.tm_min) / TARIFF_SLOT_MINUTES;
+        bool in_day = slot >= 0 && slot < TARIFF_SLOTS;
+        bool slot_priced = priced && in_day && tariff.price[slot] != TARIFF_NO_PRICE;
+        double price = slot_priced ? (double)tariff.price[slot] / scale : 0.0;
+
         double grid_w = grid[i] / 1000.0;
         double inv_w  = inv[i] / 1000.0;
         double bat_w  = bat[i] / 1000.0; // supplied: + discharging, - charging
@@ -860,6 +877,31 @@ static bool compute_day_split(const char *date, const std::vector<stream_info_t>
             double un_wh = (total - loads_sum) / 60.0;
             un_solar += un_wh * s;
             un_grid  += un_wh * (1.0 - s);
+
+            if (priced) {
+                // Import the house used, at this slot's price, plus the grid
+                // share of the battery's output at what that charge cost.
+                double used_import = grid_w > 0 ? (grid_w < total ? grid_w : total) : 0.0;
+                double bat_house   = total * (1.0 - g) * b;
+                double cost = used_import / 60000.0 * price +
+                              bat_house / 60000.0 * (1.0 - f) * battery_grid_price(L, cheapest);
+                for (size_t k = 0; k < loads.size(); k++) {
+                    int32_t v = loads[k].second[i];
+                    if (v > 0) load_cost[k] += cost * (v / 1000.0 / total);
+                }
+                un_cost += cost * ((total - loads_sum) / total);
+                if (slots && in_day) (*slots)[slot].cost += cost;
+            }
+            if (slots && in_day) (*slots)[slot].kwh += total / 60000.0;
+        }
+        if (slots && in_day) {
+            slot_cost_t &sc = (*slots)[slot];
+            if (slot_priced) sc.priced = true;
+            // PV generation: the inverter's AC output less what the battery
+            // supplied to it (or plus what it took), per the DC-coupled assumption above.
+            double pv_w = inv_w - bat_w;
+            if (pv_w > 0) sc.pv_kwh += pv_w / 60000.0;
+            if (have_soc && soc[i] >= 0) sc.soc_half = soc[i];
         }
 
         // Update the battery ledger with this minute's flow.
@@ -869,6 +911,10 @@ static bool compute_day_split(const char *date, const std::vector<stream_info_t>
                 double cg = inv_w < 0 ? (-inv_w < c ? -inv_w : c) : 0.0; // pulled from the AC side
                 pend_s += c - cg;
                 pend_g += cg;
+                if (slot_priced && cg > 0) {
+                    pend_gk += cg / 60000.0;
+                    pend_gc += cg / 60000.0 * price;
+                }
             }
             if (soc[i] >= 0) { // else no reading this minute
                 double u    = soc[i] > kBatteryReserveHalfPct ? soc[i] - kBatteryReserveHalfPct : 0.0;
@@ -876,9 +922,11 @@ static bool compute_day_split(const char *date, const std::vector<stream_info_t>
                 if (u <= 0) {
                     L = battery_ledger_t{}; // down to the reserve: nothing usable left
                     pend_s = pend_g = 0.0;  // charge below the reserve is not counted
+                    pend_gk = pend_gc = 0.0;
                 } else if (rebase && L.known) {
                     L.e_wh = u;
                     pend_s = pend_g = 0.0;
+                    pend_gk = pend_gc = 0.0;
                 } else if (u > held) {
                     // The rise takes the mix of the charge that produced it; a rise
                     // with no charge recorded keeps the current mix (grid if unknown).
@@ -887,10 +935,17 @@ static bool compute_day_split(const char *date, const std::vector<stream_info_t>
                     L.f     = (L.f * held + r * (u - held)) / u;
                     L.e_wh  = u;
                     L.known = true;
+                    L.gk   += pend_gk; // the grid charge comes in at what it cost
+                    L.gc   += pend_gc;
                     pend_s = pend_g = 0.0;
+                    pend_gk = pend_gc = 0.0;
                 } else if (u < held) {
+                    double keep = u / held; // the grid charge leaves in proportion
+                    L.gk  *= keep;
+                    L.gc  *= keep;
                     L.e_wh = u;
                     pend_s = pend_g = 0.0;
+                    pend_gk = pend_gc = 0.0;
                 }
                 rebase = false;
             }
@@ -902,9 +957,19 @@ static bool compute_day_split(const char *date, const std::vector<stream_info_t>
             L.e_wh  = (L.known ? L.e_wh : 0.0) + c / 60.0;
             L.f     = (solar_held + cs / 60.0) / L.e_wh;
             L.known = true;
+            if (slot_priced && cg > 0) {
+                L.gk += cg / 60000.0;
+                L.gc += cg / 60000.0 * price;
+            }
         } else if (bat_w > 0 && L.known) {
+            double before = L.e_wh;
             L.e_wh -= bat_w / 60.0 / kBatteryRoundTrip;
-            if (L.e_wh <= 0) L = battery_ledger_t{};
+            if (L.e_wh <= 0) {
+                L = battery_ledger_t{};
+            } else {
+                L.gk *= L.e_wh / before;
+                L.gc *= L.e_wh / before;
+            }
         }
 
         if (hourly && i % 60 == 59) {
@@ -919,6 +984,16 @@ static bool compute_day_split(const char *date, const std::vector<stream_info_t>
     out.wh.push_back({ UNMONITORED_KEY, { un_solar, un_grid } });
     out.end = L;
     out.end.soc = have_soc;
+
+    // Costs are kept in the tariff's money units (value x 10^decimals), as cached.
+    out.priced = priced;
+    out.cost = day_cost_t{};
+    if (priced) {
+        out.cost.currency = tariff.currency;
+        out.cost.decimals = tariff.decimals;
+        for (size_t k = 0; k < loads.size(); k++) out.cost.cost.emplace_back(loads[k].first, load_cost[k] * scale);
+        out.cost.cost.emplace_back(UNMONITORED_KEY, un_cost * scale);
+    }
     return true;
 }
 
@@ -947,7 +1022,10 @@ static bool read_split_cache(const char *date, day_split_t &out)
     cJSON *solar  = cJSON_GetObjectItemCaseSensitive(root, "solar_kwh");
     cJSON *gridk  = cJSON_GetObjectItemCaseSensitive(root, "grid_kwh");
     cJSON *ledger = cJSON_GetObjectItemCaseSensitive(root, "ledger");
-    bool ok = cJSON_IsObject(solar) && cJSON_IsObject(gridk) && cJSON_IsObject(ledger);
+    cJSON *model  = cJSON_GetObjectItemCaseSensitive(root, "model");
+    // Splits cached before the ledger carried the cost of its grid charge are recomputed.
+    bool ok = cJSON_IsObject(solar) && cJSON_IsObject(gridk) && cJSON_IsObject(ledger) &&
+              cJSON_IsNumber(model) && (int)model->valuedouble == kCostModel;
     if (ok) {
         out.wh.clear();
         cJSON *c = nullptr;
@@ -965,6 +1043,12 @@ static bool read_split_cache(const char *date, day_split_t &out)
             out.end.e_wh  = e->valuedouble;
             out.end.f     = fr->valuedouble;
             out.end.known = true;
+            cJSON *gk = cJSON_GetObjectItemCaseSensitive(ledger, "grid_kwh");
+            cJSON *gc = cJSON_GetObjectItemCaseSensitive(ledger, "grid_cost");
+            if (cJSON_IsNumber(gk) && cJSON_IsNumber(gc)) {
+                out.end.gk = gk->valuedouble;
+                out.end.gc = gc->valuedouble;
+            }
         }
     }
     cJSON_Delete(root);
@@ -974,6 +1058,7 @@ static bool read_split_cache(const char *date, day_split_t &out)
 static void write_split_cache(const char *date, const day_split_t &ds)
 {
     cJSON *root  = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "model", kCostModel);
     cJSON *solar = cJSON_AddObjectToObject(root, "solar_kwh");
     cJSON *gridk = cJSON_AddObjectToObject(root, "grid_kwh");
     for (const auto &w : ds.wh) {
@@ -985,6 +1070,8 @@ static void write_split_cache(const char *date, const day_split_t &ds)
     cJSON_AddNumberToObject(ledger, "f", ds.end.f);
     cJSON_AddBoolToObject(ledger, "known", ds.end.known);
     cJSON_AddBoolToObject(ledger, "soc", ds.end.soc);
+    cJSON_AddNumberToObject(ledger, "grid_kwh", ds.end.gk);
+    cJSON_AddNumberToObject(ledger, "grid_cost", ds.end.gc);
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json) return;
@@ -999,13 +1086,28 @@ static void write_split_cache(const char *date, const day_split_t &ds)
     free(json);
 }
 
-// Like day_cost(): a finished day is computed once and cached, today is live.
-static bool day_split(const char *date, bool is_today, const std::vector<stream_info_t> &streams,
-                      const battery_ledger_t &start, day_split_t &out)
+static battery_ledger_t ledger_before(const char *date, int depth = 7);
+
+// A day's solar/grid split and, when it has a tariff, its cost, from one pass
+// over its minute files. A finished day's files and tariff never change, so it
+// is computed once and cached; today is always computed live. The pass starts
+// from `start`, or from the day before's closing ledger when that is null.
+static bool day_figures(const char *date, bool is_today, const std::vector<stream_info_t> &streams,
+                        const battery_ledger_t *start, day_split_t &out,
+                        std::vector<slot_cost_t> *slots = nullptr)
 {
-    if (!is_today && read_split_cache(date, out)) return true;
-    if (!compute_day_split(date, streams, start, out)) return false;
-    if (!is_today) write_split_cache(date, out);
+    if (!is_today && read_split_cache(date, out)) {
+        tariff_day_t tariff;
+        out.priced = false;
+        if (!tariff_load_day(date, &tariff)) return true; // nothing to price
+        if (read_cost_cache(date, out.cost)) { out.priced = true; return true; }
+    }
+    battery_ledger_t from = start ? *start : ledger_before(date);
+    if (!compute_day_split(date, streams, from, out, nullptr, slots)) return false;
+    if (!is_today) {
+        write_split_cache(date, out);
+        if (out.priced) write_cost_cache(date, out.cost);
+    }
     return true;
 }
 
@@ -1013,7 +1115,7 @@ static bool day_split(const char *date, bool is_today, const std::vector<stream_
 // A day that was never split (the HEM was off at midnight) is split now, chaining
 // back up to `depth` days, so the answer does not depend on what ran first.
 // Unknown when there is no data to chain from.
-static battery_ledger_t ledger_before(const char *date, int depth = 7)
+static battery_ledger_t ledger_before(const char *date, int depth)
 {
     time_t t;
     if (!local_day_start(date, &t)) return battery_ledger_t{};
@@ -1031,13 +1133,40 @@ static battery_ledger_t ledger_before(const char *date, int depth = 7)
     snprintf(path, sizeof(path), "%s/grid-%s", SD_BASE, prev);
     if (depth <= 0 || access(path, F_OK) != 0) return battery_ledger_t{};
     battery_ledger_t before = ledger_before(prev, depth - 1);
-    return day_split(prev, false, snapshot_streams(), before, ds) ? ds.end : battery_ledger_t{};
+    return day_figures(prev, false, snapshot_streams(), &before, ds) ? ds.end : battery_ledger_t{};
 }
 
-static void split_day_cached(const char *date)
+static void day_cached(const char *date)
 {
     day_split_t ds;
-    day_split(date, false, snapshot_streams(), ledger_before(date), ds);
+    day_figures(date, false, snapshot_streams(), nullptr, ds);
+}
+
+// Today's closing ledger and per-slot cost, kept from the last time today was
+// computed (the usage history re-renders it every few minutes), so the live
+// cost and the slot chart are answered without touching the SD card.
+struct today_state_t {
+    char             date[11] = "";
+    battery_ledger_t ledger;
+    bool             have_slots = false;
+    bool             priced     = false;
+    uint16_t         currency   = 0;
+    std::vector<slot_cost_t> slots;
+};
+static today_state_t s_today; // guarded by s_mutex
+
+static void today_store(const char *date, const day_split_t &ds, const std::vector<slot_cost_t> *slots)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    snprintf(s_today.date, sizeof(s_today.date), "%s", date);
+    s_today.ledger = ds.end;
+    if (slots) {
+        s_today.have_slots = true;
+        s_today.priced     = ds.priced;
+        s_today.currency   = ds.cost.currency;
+        s_today.slots      = *slots;
+    }
+    xSemaphoreGive(s_mutex);
 }
 
 char *node_power_logger_battery_source_json(void)
@@ -1051,6 +1180,7 @@ char *node_power_logger_battery_source_json(void)
     // Today's split, run from yesterday's closing ledger, leaves the ledger as it stands now.
     day_split_t ds;
     bool ok = compute_day_split(date, snapshot_streams(), ledger_before(date), ds);
+    if (ok) today_store(date, ds, nullptr);
 
     cJSON *root = cJSON_CreateObject();
     bool known = ok && ds.end.known && ds.end.e_wh > 0;
@@ -1066,94 +1196,59 @@ char *node_power_logger_battery_source_json(void)
     return json; // caller must free
 }
 
-char *node_power_logger_daily_energy_json(int days)
+// One day of the usage history as a JSON object. Slow: it reads the day's rollups
+// and cost/split caches, or the minute files for today.
+static char *render_day(const char *date, bool is_today, const std::vector<stream_info_t> &streams,
+                        int32_t *currency)
 {
-    std::vector<stream_info_t> streams = snapshot_streams();
+    cJSON *day = cJSON_CreateObject();
+    cJSON_AddStringToObject(day, "date", date);
+    cJSON *kwh = cJSON_AddObjectToObject(day, "kwh");
 
-    cJSON *root  = cJSON_CreateObject();
-    cJSON *nodes = cJSON_AddArrayToObject(root, "nodes");
     for (const auto &s : streams) {
-        cJSON *obj = cJSON_CreateObject();
-        cJSON_AddStringToObject(obj, "id",   s.graph_id.c_str());
-        cJSON_AddStringToObject(obj, "role", s.role);
-        cJSON_AddItemToArray(nodes, obj);
+        char hourly[96], minute[96];
+        if (s.is_grid) {
+            snprintf(hourly, sizeof(hourly), "%s/grid-hourly-%s", SD_BASE, date);
+            snprintf(minute, sizeof(minute), "%s/grid-%s", SD_BASE, date);
+        } else {
+            snprintf(hourly, sizeof(hourly), "%s/nodeh-%s-%s", SD_BASE, s.graph_id.c_str(), date);
+            snprintf(minute, sizeof(minute), "%s/node-%s-%s", SD_BASE, s.graph_id.c_str(), date);
+        }
+        double v;
+        if (file_kwh(hourly, minute, &v))
+            cJSON_AddNumberToObject(kwh, s.graph_id.c_str(), v);
     }
 
-    cJSON *arr = cJSON_AddArrayToObject(root, "days");
-    time_t now = time(NULL);
-    struct tm today;
-    localtime_r(&now, &today);
-
-    bool     have_currency = false;
-    uint16_t currency = 0;
-    battery_ledger_t ledger; // seeded from the day before the window on the first iteration
-    bool ledger_seeded = false;
-
-    // Oldest first. Step the calendar day via mktime so DST changes are handled.
-    for (int back = days - 1; back >= 0; back--) {
-        struct tm d = today;
-        d.tm_hour = 12; // midday avoids DST edge cases when normalising
-        d.tm_mday -= back;
-        mktime(&d);
-        char date[11];
-        strftime(date, sizeof(date), "%Y-%m-%d", &d);
-
-        cJSON *day = cJSON_CreateObject();
-        cJSON_AddStringToObject(day, "date", date);
-        cJSON *kwh = cJSON_AddObjectToObject(day, "kwh");
-
-        for (const auto &s : streams) {
-            char hourly[96], minute[96];
-            if (s.is_grid) {
-                snprintf(hourly, sizeof(hourly), "%s/grid-hourly-%s", SD_BASE, date);
-                snprintf(minute, sizeof(minute), "%s/grid-%s", SD_BASE, date);
-            } else {
-                snprintf(hourly, sizeof(hourly), "%s/nodeh-%s-%s", SD_BASE, s.graph_id.c_str(), date);
-                snprintf(minute, sizeof(minute), "%s/node-%s-%s", SD_BASE, s.graph_id.c_str(), date);
-            }
-            double v;
-            if (file_kwh(hourly, minute, &v))
-                cJSON_AddNumberToObject(kwh, s.graph_id.c_str(), v);
-        }
+    // Days are rendered oldest first, so the day before this one already has its
+    // closing battery ledger cached.
+    *currency = -1;
+    day_split_t ds;
+    std::vector<slot_cost_t> slots;
+    if (day_figures(date, is_today, streams, nullptr, ds, is_today ? &slots : nullptr)) {
+        if (is_today) today_store(date, ds, &slots);
 
         // Cost in major currency units (the stored money value / 10^decimals),
         // so days priced with different precision still add up. Omitted without a tariff.
-        day_cost_t dc;
-        if (day_cost(date, back == 0, streams, dc, true)) {
-            double scale = pow(10.0, dc.decimals);
+        if (ds.priced) {
+            double scale = pow(10.0, ds.cost.decimals);
             cJSON *cost = cJSON_AddObjectToObject(day, "cost");
-            for (const auto &c : dc.cost) cJSON_AddNumberToObject(cost, c.first.c_str(), c.second / scale);
-            have_currency = true;
-            currency = dc.currency;
+            for (const auto &c : ds.cost.cost) cJSON_AddNumberToObject(cost, c.first.c_str(), c.second / scale);
+            *currency = ds.cost.currency;
         }
 
-        // Solar vs grid energy per load, chaining the battery ledger day to day.
-        if (!ledger_seeded) {
-            ledger = ledger_before(date);
-            ledger_seeded = true;
+        // Solar vs grid energy per load.
+        cJSON *solar = cJSON_AddObjectToObject(day, "solar_kwh");
+        cJSON *gridk = cJSON_AddObjectToObject(day, "grid_kwh");
+        for (const auto &w : ds.wh) {
+            cJSON_AddNumberToObject(solar, w.first.c_str(), w.second.first / 1000.0);
+            cJSON_AddNumberToObject(gridk, w.first.c_str(), w.second.second / 1000.0);
         }
-        day_split_t ds;
-        if (day_split(date, back == 0, streams, ledger, ds)) {
-            cJSON *solar = cJSON_AddObjectToObject(day, "solar_kwh");
-            cJSON *gridk = cJSON_AddObjectToObject(day, "grid_kwh");
-            for (const auto &w : ds.wh) {
-                cJSON_AddNumberToObject(solar, w.first.c_str(), w.second.first / 1000.0);
-                cJSON_AddNumberToObject(gridk, w.first.c_str(), w.second.second / 1000.0);
-            }
-            ledger = ds.end;
-        } else {
-            ledger = battery_ledger_t{}; // no grid data: the battery's history is lost
-        }
-        cJSON_AddItemToArray(arr, day);
     }
 
-    if (have_currency) cJSON_AddNumberToObject(root, "currency", currency);
-
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    return json; // caller must free
+    char *json = cJSON_PrintUnformatted(day);
+    cJSON_Delete(day);
+    return json;
 }
-
 
 // ---- Diagnostics (served by the MCP endpoint) -------------------------------
 
@@ -1190,6 +1285,10 @@ static void add_ledger(cJSON *obj, const battery_ledger_t &l)
     cJSON_AddNumberToObject(obj, "grid_pct", round((1.0 - f) * 1000.0) / 10.0);
     // State-of-charge days hold usable charge in half-percent; older days hold Wh.
     cJSON_AddNumberToObject(obj, "held", round(l.soc ? l.e_wh * 5.0 : l.e_wh * 10.0) / 10.0);
+    // Priced grid charge still held, what it cost, and so what was paid per kWh.
+    cJSON_AddNumberToObject(obj, "grid_kwh_charged", round(l.gk * 1000.0) / 1000.0);
+    cJSON_AddNumberToObject(obj, "grid_cost", round(l.gc * 10000.0) / 10000.0);
+    if (l.gk > 1e-6) cJSON_AddNumberToObject(obj, "grid_price_per_kwh", round(l.gc / l.gk * 10000.0) / 10000.0);
 }
 
 char *node_power_logger_battery_mix_trace_json(const char *date_str)
@@ -1434,7 +1533,7 @@ char *node_power_logger_stream_health_json(void)
     return json; // caller must free
 }
 
-int node_power_logger_recompute_from(const char *date_str)
+static int recompute_days(const char *date_str)
 {
     char date[16], today[11];
     today_str(today, sizeof(today));
@@ -1465,10 +1564,8 @@ int node_power_logger_recompute_from(const char *date_str)
     battery_ledger_t ledger = ledger_before(days[0].c_str());
     int done = 0;
     for (const auto &day : days) {
-        day_cost_t dc;
-        day_cost(day.c_str(), false, streams, dc, true);
         day_split_t ds;
-        if (day_split(day.c_str(), false, streams, ledger, ds)) {
+        if (day_figures(day.c_str(), false, streams, &ledger, ds)) {
             ledger = ds.end;
             done++;
         } else {
@@ -1669,4 +1766,488 @@ char *node_power_logger_usage_forecast_json(const char *date_str)
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     return json; // caller must free
+}
+
+// ---- Live cost -----------------------------------------------------------------
+// The cost of what the house is drawing right now, priced the same way as the
+// daily cost (compute_day_split) so the live figure and the history agree:
+// import the house uses costs the current slot's price, the battery's output
+// costs what its grid charge cost (its solar share is free), and solar is free.
+// That cost is shared across the loads and the unmonitored remainder by their
+// share of consumption. Import charging the battery is reported on its own: it
+// is stored, and paid for by the loads when the battery discharges.
+
+char *node_power_logger_live_cost_json(void)
+{
+    struct live_t { std::string graph_id; const char *role; uint64_t node; uint16_t ep; bool have; int64_t mw; };
+    std::vector<live_t> live;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    for (const auto &s : s_streams)
+        live.push_back({ s.graph_id, s.role, s.node_id, s.endpoint_id, false, 0 });
+    xSemaphoreGive(s_mutex);
+
+    std::vector<ValueCacheEntry> snap = ValueCache::instance().snapshot();
+    for (auto &l : live) {
+        for (const auto &v : snap) {
+            if (!v.valid || v.node_id != l.node || v.endpoint_id != l.ep) continue;
+            if (v.cluster_id != EPM_CLUSTER_ID || v.attribute_id != EPM_ACTIVE_POWER_ATTR) continue;
+            l.have = true;
+            l.mw   = v.value; // raw Matter sign (+ = into the device)
+            break;
+        }
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    const live_t *grid = nullptr;
+    for (const auto &l : live) if (strcmp(l.role, "grid") == 0) { grid = &l; break; }
+    if (!grid || !grid->have) {
+        // Without the grid reading there is no import to price and no total to share.
+        cJSON_AddBoolToObject(root, "available", false);
+        char *json = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        return json;
+    }
+
+    double grid_w = grid->mw / 1000.0;
+    double inv_w = 0.0, bat_w = 0.0, loads_sum = 0.0;
+    bool have_battery = false;
+    bool complete = true;
+    for (const auto &l : live) {
+        if (&l == grid) continue;
+        if (!l.have) { complete = false; continue; }
+        if (strcmp(l.role, "solar") == 0)        inv_w += supplied_mw((int32_t)l.mw) / 1000.0;
+        else if (strcmp(l.role, "battery") == 0) { bat_w += supplied_mw((int32_t)l.mw) / 1000.0; have_battery = true; }
+        else if (l.mw > 0)                       loads_sum += l.mw / 1000.0;
+    }
+    double total = grid_w + inv_w;
+    if (loads_sum > total) total = loads_sum; // metering disagreement: never negative remainder
+    if (total < 0) total = 0;
+
+    // Where the consumption is coming from, as in compute_day_split.
+    double g = total > 0 && grid_w > 0 ? grid_w / total : 0.0;
+    if (g > 1.0) g = 1.0;
+    double inv_pos = inv_w > 0 ? inv_w : 0.0;
+    double dis     = bat_w > 0 ? bat_w : 0.0;
+    double b = inv_pos > 0 ? (dis < inv_pos ? dis : inv_pos) / inv_pos : 0.0;
+
+    // Price in force now, in major currency units per kWh.
+    bool priced = false;
+    double price = 0.0, cheapest = 0.0;
+    uint16_t currency = 0;
+    char date[11];
+    time_t now = time(NULL);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    strftime(date, sizeof(date), "%Y-%m-%d", &lt);
+    tariff_day_t *tariff = (tariff_day_t *)malloc(sizeof(tariff_day_t));
+    if (tariff && tariff_load_day(date, tariff)) {
+        int slot = (lt.tm_hour * 60 + lt.tm_min) / TARIFF_SLOT_MINUTES;
+        if (slot >= 0 && slot < TARIFF_SLOTS && tariff->price[slot] != TARIFF_NO_PRICE) {
+            priced   = true;
+            price    = (double)tariff->price[slot] / pow(10.0, tariff->decimals);
+            currency = tariff->currency;
+            cheapest = cheapest_price(*tariff);
+            if (cheapest < 0) cheapest = 0.0;
+        }
+    }
+    free(tariff);
+
+    // The battery's ledger as of the last time today was computed (at most a few
+    // minutes old). Unknown before then, which prices its output as unknown-origin grid charge.
+    battery_ledger_t L;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (strcmp(s_today.date, date) == 0) L = s_today.ledger;
+    xSemaphoreGive(s_mutex);
+    double f = L.known ? L.f : 0.0;
+    double bat_price = battery_grid_price(L, cheapest) * (1.0 - f); // per kWh delivered, solar share free
+
+    double import_w   = grid_w > 0 ? grid_w : 0.0;
+    double used_import = import_w < total ? import_w : total;
+    double bat_house  = total * (1.0 - g) * b;
+    double rate = used_import / 1000.0 * price + bat_house / 1000.0 * bat_price; // per hour
+    double charge_rate = (import_w - used_import) / 1000.0 * price; // import going into the battery
+
+    cJSON_AddBoolToObject(root, "available", true);
+    cJSON_AddBoolToObject(root, "complete", complete);
+    cJSON_AddBoolToObject(root, "priced", priced);
+    if (priced) {
+        cJSON_AddNumberToObject(root, "currency", currency);
+        cJSON_AddNumberToObject(root, "price", price);
+    }
+    cJSON_AddNumberToObject(root, "consumption_w", total);
+    cJSON_AddNumberToObject(root, "import_w", import_w);
+    cJSON_AddNumberToObject(root, "export_w", grid_w < 0 ? -grid_w : 0.0);
+    cJSON *src = cJSON_AddObjectToObject(root, "sources_w");
+    cJSON_AddNumberToObject(src, "grid", total * g);
+    cJSON_AddNumberToObject(src, "solar", total * (1.0 - g) * (1.0 - b));
+    cJSON_AddNumberToObject(src, "battery", total * (1.0 - g) * b);
+    if (priced) {
+        cJSON_AddNumberToObject(root, "cost_per_hour", rate);
+        if (total > 0) cJSON_AddNumberToObject(root, "effective_price", rate / (total / 1000.0));
+        if (have_battery) {
+            cJSON_AddNumberToObject(root, "battery_price", bat_price);
+            cJSON_AddNumberToObject(root, "battery_charge_cost_per_hour", charge_rate);
+        }
+    }
+
+    auto ids   = (char (*)[APPLIANCE_ID_MAX_LEN])calloc(kUsageMaxNames, APPLIANCE_ID_MAX_LEN);
+    auto names = (char (*)[APPLIANCE_NAME_MAX_LEN])calloc(kUsageMaxNames, APPLIANCE_NAME_MAX_LEN);
+    size_t named = (ids && names) ? appliance_enumerate(ids, names, kUsageMaxNames) : 0;
+
+    cJSON *arr = cJSON_AddArrayToObject(root, "loads");
+    for (const auto &l : live) {
+        if (strcmp(l.role, "load") != 0) continue;
+        const char *name = l.graph_id.c_str();
+        for (size_t i = 0; i < named; i++)
+            if (l.graph_id == ids[i]) { name = names[i]; break; }
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "id", l.graph_id.c_str());
+        cJSON_AddStringToObject(o, "name", name);
+        if (l.have) {
+            double w = l.mw > 0 ? l.mw / 1000.0 : 0.0;
+            cJSON_AddNumberToObject(o, "power_w", w);
+            if (priced) cJSON_AddNumberToObject(o, "cost_per_hour", total > 0 ? rate * w / total : 0.0);
+        }
+        cJSON_AddItemToArray(arr, o);
+    }
+    free(ids);
+    free(names);
+
+    cJSON *un = cJSON_AddObjectToObject(root, "unmonitored");
+    cJSON_AddNumberToObject(un, "power_w", total - loads_sum);
+    if (priced)
+        cJSON_AddNumberToObject(un, "cost_per_hour", total > 0 ? rate * (total - loads_sum) / total : rate);
+
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return json; // caller must free
+}
+
+char *node_power_logger_cost_slots_json(void)
+{
+    cJSON *root = cJSON_CreateObject();
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    char today[11];
+    today_str(today, sizeof(today));
+    bool ready = s_today.have_slots && strcmp(s_today.date, today) == 0;
+    cJSON_AddStringToObject(root, "date", today);
+    cJSON_AddBoolToObject(root, "building", !ready);
+    if (ready) {
+        cJSON_AddBoolToObject(root, "priced", s_today.priced);
+        if (s_today.priced) cJSON_AddNumberToObject(root, "currency", s_today.currency);
+        cJSON *arr = cJSON_AddArrayToObject(root, "slots");
+        for (const auto &sl : s_today.slots) {
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddNumberToObject(o, "kwh", round(sl.kwh * 10000.0) / 10000.0);
+            if (sl.priced) cJSON_AddNumberToObject(o, "cost", round(sl.cost * 100000.0) / 100000.0);
+            cJSON_AddNumberToObject(o, "solar_kwh", round(sl.pv_kwh * 10000.0) / 10000.0);
+            if (sl.soc_half >= 0) cJSON_AddNumberToObject(o, "soc_pct", sl.soc_half / 2.0);
+            cJSON_AddItemToArray(arr, o);
+        }
+    }
+    xSemaphoreGive(s_mutex);
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return json; // caller must free
+}
+
+// ---- Usage history ----------------------------------------------------------
+// Rendering a day means opening a dozen or more files, which takes over a second
+// per day on the SD card, so the history is generated ahead of time and requests
+// are answered from memory. A finished day never changes: it is rendered once,
+// and kept in /sdcard/usage-history across reboots. Today is re-rendered on a timer.
+
+static constexpr int      kHistoryDays      = 60; // the most any caller asks for, today included
+static constexpr uint32_t kHistoryRefreshMs = 5 * 60 * 1000;
+static constexpr uint32_t kClockRetryMs     = 5 * 1000;
+static constexpr int      kHistoryFormat    = 2;  // bump when a row's fields or their meaning change
+static constexpr long     kHistoryMaxFile   = 1024 * 1024;
+
+static const char *HISTORY_PATH     = SD_BASE "/usage-history";
+static const char *HISTORY_TMP_PATH = SD_BASE "/usage-history.tmp";
+
+// Rows are around a kilobyte, small enough for malloc to put them in internal RAM.
+template <class T>
+struct psram_allocator {
+    using value_type = T;
+    psram_allocator() = default;
+    template <class U> psram_allocator(const psram_allocator<U> &) {}
+    T *allocate(size_t n)
+    {
+        void *p = heap_caps_malloc(n * sizeof(T), MALLOC_CAP_SPIRAM);
+        return static_cast<T *>(p ? p : malloc(n * sizeof(T)));
+    }
+    void deallocate(T *p, size_t) { free(p); }
+    template <class U> bool operator==(const psram_allocator<U> &) const { return true; }
+    template <class U> bool operator!=(const psram_allocator<U> &) const { return false; }
+};
+
+using ps_string = std::basic_string<char, std::char_traits<char>, psram_allocator<char>>;
+
+struct history_row_t {
+    char      date[11] = "";
+    int32_t   currency = -1; // ISO 4217 numeric, -1 when the day has no cost
+    ps_string json;
+};
+
+using history_rows_t = std::vector<history_row_t, psram_allocator<history_row_t>>;
+
+// Only the worker replaces the rows, under s_hist_mutex, which is never held
+// across SD access so a request cannot wait on a rebuild.
+static history_rows_t    s_hist_rows;        // finished days, oldest first
+static history_row_t     s_hist_today;
+static ps_string         s_hist_nodes;       // the "nodes" array
+static bool              s_hist_ready = false;
+static char              s_hist_stale_from[11] = ""; // rows from this date need re-rendering
+
+static bool clock_is_set(void)
+{
+    return time(NULL) > 1700000000;
+}
+
+static ps_string render_nodes(const std::vector<stream_info_t> &streams)
+{
+    cJSON *nodes = cJSON_CreateArray();
+    for (const auto &s : streams) {
+        cJSON *obj = cJSON_CreateObject();
+        cJSON_AddStringToObject(obj, "id",   s.graph_id.c_str());
+        cJSON_AddStringToObject(obj, "role", s.role);
+        cJSON_AddItemToArray(nodes, obj);
+    }
+    char *json = cJSON_PrintUnformatted(nodes);
+    cJSON_Delete(nodes);
+    ps_string out(json ? json : "[]");
+    free(json);
+    return out;
+}
+
+static history_row_t render_row(const char *date, bool is_today, const std::vector<stream_info_t> &streams)
+{
+    history_row_t row;
+    snprintf(row.date, sizeof(row.date), "%s", date);
+    char *json = render_day(date, is_today, streams, &row.currency);
+    if (json) row.json = json;
+    free(json);
+    return row;
+}
+
+static const history_row_t *find_row(const history_rows_t &rows, const char *date)
+{
+    for (const auto &r : rows)
+        if (strcmp(r.date, date) == 0) return &r;
+    return nullptr;
+}
+
+// One line each: the format version, the nodes array, then "<date> <currency> <json>".
+// cJSON escapes newlines inside strings, so a line is always a whole record.
+static void history_save(void)
+{
+    FILE *f = fopen(HISTORY_TMP_PATH, "w");
+    if (!f) {
+        ESP_LOGW(TAG, "Cannot open %s for write", HISTORY_TMP_PATH);
+        return;
+    }
+    bool ok = fprintf(f, "%d\n%s\n", kHistoryFormat, s_hist_nodes.c_str()) > 0;
+    for (const auto &r : s_hist_rows)
+        ok = ok && fprintf(f, "%s %ld %s\n", r.date, (long)r.currency, r.json.c_str()) > 0;
+    ok = fclose(f) == 0 && ok;
+    if (!ok) {
+        ESP_LOGW(TAG, "Failed writing %s", HISTORY_TMP_PATH);
+        unlink(HISTORY_TMP_PATH);
+        return;
+    }
+    // FAT cannot rename over a file. Losing power between these two steps only
+    // costs a rebuild.
+    unlink(HISTORY_PATH);
+    if (rename(HISTORY_TMP_PATH, HISTORY_PATH) != 0)
+        ESP_LOGW(TAG, "Cannot replace %s", HISTORY_PATH);
+}
+
+// A malformed file is abandoned and rebuilt by the first refresh. A truncated one
+// keeps its complete rows; the first refresh renders the days that were lost.
+static void history_load(void)
+{
+    FILE *f = fopen(HISTORY_PATH, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len <= 0 || len > kHistoryMaxFile) { fclose(f); return; }
+    ps_string buf((size_t)len, '\0');
+    size_t got = fread(&buf[0], 1, (size_t)len, f);
+    fclose(f);
+    if (got != (size_t)len) return;
+
+    char *p   = &buf[0];
+    char *end = p + len;
+    auto next_line = [&]() -> char * {
+        if (p >= end) return nullptr;
+        char *line = p;
+        char *nl = (char *)memchr(p, '\n', end - p);
+        if (!nl) return nullptr; // an incomplete line is never trusted
+        *nl = '\0';
+        p = nl + 1;
+        return line;
+    };
+
+    char *version = next_line();
+    char *nodes   = next_line();
+    if (!version || !nodes || atoi(version) != kHistoryFormat) return;
+
+    history_rows_t rows;
+    while (char *line = next_line()) {
+        history_row_t row;
+        long currency = -1;
+        int  json_at  = 0;
+        if (sscanf(line, "%10s %ld %n", row.date, &currency, &json_at) != 2 ||
+            strlen(row.date) != 10 || line[json_at] != '{') {
+            ESP_LOGW(TAG, "Discarding malformed %s", HISTORY_PATH);
+            return;
+        }
+        row.currency = (int32_t)currency;
+        row.json     = line + json_at;
+        rows.push_back(std::move(row));
+    }
+
+    xSemaphoreTake(s_hist_mutex, portMAX_DELAY);
+    s_hist_rows.swap(rows);
+    s_hist_nodes = nodes;
+    s_hist_ready = true;
+    xSemaphoreGive(s_hist_mutex);
+    ESP_LOGI(TAG, "Loaded usage history (%u day(s))", (unsigned)s_hist_rows.size());
+}
+
+// Bring the rows up to date: render what is missing or stale, reuse the rest, and
+// always re-render today. The current rows keep being served until this finishes.
+static void history_refresh(void)
+{
+    if (!clock_is_set()) return;
+
+    xSemaphoreTake(s_compute_mutex, portMAX_DELAY);
+
+    std::vector<stream_info_t> streams = snapshot_streams();
+    ps_string nodes = render_nodes(streams);
+
+    char today[11], stale_from[11];
+    today_str(today, sizeof(today));
+    xSemaphoreTake(s_hist_mutex, portMAX_DELAY);
+    snprintf(stale_from, sizeof(stale_from), "%s", s_hist_stale_from);
+    s_hist_stale_from[0] = '\0';
+    xSemaphoreGive(s_hist_mutex);
+
+    // The rows hold one figure per stream, so a topology edit touches all of them.
+    bool rebuild = nodes != s_hist_nodes;
+    bool changed = rebuild;
+
+    history_rows_t rows;
+    rows.reserve(kHistoryDays - 1);
+    for (int back = kHistoryDays - 1; back >= 1; back--) {
+        char date[11];
+        if (!date_add(today, -back, date, sizeof(date))) continue;
+        const history_row_t *have = rebuild ? nullptr : find_row(s_hist_rows, date);
+        if (have && (stale_from[0] == '\0' || strcmp(date, stale_from) < 0)) {
+            rows.push_back(*have);
+        } else {
+            rows.push_back(render_row(date, false, streams));
+            changed = true;
+        }
+    }
+
+    history_row_t today_row = render_row(today, true, streams);
+
+    xSemaphoreTake(s_hist_mutex, portMAX_DELAY);
+    if (changed) {
+        s_hist_rows.swap(rows);
+        s_hist_nodes = nodes;
+    }
+    s_hist_today = std::move(today_row);
+    s_hist_ready = true;
+    xSemaphoreGive(s_hist_mutex);
+
+    if (changed) {
+        history_save();
+        ESP_LOGI(TAG, "Usage history updated to %s", today);
+    }
+    xSemaphoreGive(s_compute_mutex);
+}
+
+static void history_task(void *arg)
+{
+    history_load();
+    for (;;) {
+        history_refresh();
+
+        uint32_t wait_ms = clock_is_set() ? kHistoryRefreshMs : kClockRetryMs;
+        uint32_t bits = 0;
+        xTaskNotifyWait(0, UINT32_MAX, &bits, pdMS_TO_TICKS(wait_ms));
+        if (bits & HIST_BIT_MIDNIGHT)
+            run_midnight_job();
+    }
+}
+
+char *node_power_logger_daily_energy_json(int days)
+{
+    if (days < 1) days = 1;
+    if (days > kHistoryDays) days = kHistoryDays;
+
+    char today[11];
+    today_str(today, sizeof(today));
+
+    ps_string out;
+    xSemaphoreTake(s_hist_mutex, portMAX_DELAY);
+    if (!s_hist_ready || !clock_is_set()) {
+        out = "{\"building\":true,\"nodes\":[],\"days\":[]}";
+    } else {
+        out.reserve(s_hist_nodes.size() + (size_t)days * (s_hist_today.json.size() + 8) + 64);
+        out += "{\"nodes\":";
+        out += s_hist_nodes;
+        out += ",\"days\":[";
+
+        // Oldest first. A day with no row yet goes out empty, as a day with no data.
+        int32_t currency = -1;
+        for (int back = days - 1; back >= 0; back--) {
+            char date[11];
+            if (!date_add(today, -back, date, sizeof(date))) continue;
+            const history_row_t *row = strcmp(s_hist_today.date, date) == 0
+                                     ? &s_hist_today : find_row(s_hist_rows, date);
+            if (back != days - 1) out += ',';
+            if (row && !row->json.empty()) {
+                out += row->json;
+                if (row->currency >= 0) currency = row->currency;
+            } else {
+                out += "{\"date\":\"";
+                out += date;
+                out += "\",\"kwh\":{}}";
+            }
+        }
+        out += ']';
+        if (currency >= 0) {
+            char tail[24];
+            snprintf(tail, sizeof(tail), ",\"currency\":%ld", (long)currency);
+            out += tail;
+        }
+        out += '}';
+    }
+    xSemaphoreGive(s_hist_mutex);
+
+    char *json = (char *)heap_caps_malloc(out.size() + 1, MALLOC_CAP_SPIRAM);
+    if (!json) json = (char *)malloc(out.size() + 1);
+    if (json) memcpy(json, out.c_str(), out.size() + 1);
+    return json; // caller must free
+}
+
+int node_power_logger_recompute_from(const char *date_str)
+{
+    xSemaphoreTake(s_compute_mutex, portMAX_DELAY);
+    int done = recompute_days(date_str);
+    xSemaphoreGive(s_compute_mutex);
+
+    if (done >= 0) {
+        xSemaphoreTake(s_hist_mutex, portMAX_DELAY);
+        if (s_hist_stale_from[0] == '\0' || strcmp(date_str, s_hist_stale_from) < 0)
+            snprintf(s_hist_stale_from, sizeof(s_hist_stale_from), "%s", date_str);
+        xSemaphoreGive(s_hist_mutex);
+        xTaskNotify(s_hist_task, HIST_BIT_REFRESH, eSetBits);
+    }
+    return done;
 }

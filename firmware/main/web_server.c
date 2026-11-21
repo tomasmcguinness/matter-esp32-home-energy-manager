@@ -1087,6 +1087,34 @@ static esp_err_t battery_source_get_handler(httpd_req_t *req)
     return err;
 }
 
+static esp_err_t cost_now_get_handler(httpd_req_t *req)
+{
+    char *json = node_power_logger_live_cost_json();
+    if (!json)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, json);
+    free(json);
+    return err;
+}
+
+static esp_err_t cost_slots_get_handler(httpd_req_t *req)
+{
+    char *json = node_power_logger_cost_slots_json();
+    if (!json)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, json);
+    free(json);
+    return err;
+}
+
 static esp_err_t data_node_get_handler(httpd_req_t *req)
 {
     char node_id[48] = {0};
@@ -2645,7 +2673,7 @@ esp_err_t web_server_start(void)
     config.lru_purge_enable = true;
     config.uri_match_fn = uri_match_segments;
     config.stack_size = 12288;
-    config.max_uri_handlers = 64; // 60 in use: 52 here, 5 companion, 2 MCP, 1 websocket
+    config.max_uri_handlers = 64; // 62 in use: 54 here, 5 companion, 2 MCP, 1 websocket
     config.max_resp_headers = 20;
     // TCP keep-alive reaps clients that vanish without closing (sleeping tabs,
     // locked phones). Otherwise a dead WebSocket client's socket lingers and every
@@ -2683,6 +2711,8 @@ esp_err_t web_server_start(void)
     const httpd_uri_t data_node_get = {.uri = "/api/data/node", .method = HTTP_GET, .handler = data_node_get_handler};
     const httpd_uri_t data_daily_energy_get = {.uri = "/api/data/daily-energy", .method = HTTP_GET, .handler = data_daily_energy_get_handler};
     const httpd_uri_t battery_source_get = {.uri = "/api/battery/source", .method = HTTP_GET, .handler = battery_source_get_handler};
+    const httpd_uri_t cost_now_get = {.uri = "/api/cost/now", .method = HTTP_GET, .handler = cost_now_get_handler};
+    const httpd_uri_t cost_slots_get = {.uri = "/api/cost/slots", .method = HTTP_GET, .handler = cost_slots_get_handler};
     const httpd_uri_t topology_grid_put = {.uri = "/api/topology/grid", .method = HTTP_PUT, .handler = topology_grid_put_handler};
     const httpd_uri_t topology_solar_put = {.uri = "/api/topology/solar", .method = HTTP_PUT, .handler = topology_solar_put_handler};
     const httpd_uri_t topology_tariff_put = {.uri = "/api/topology/tariff", .method = HTTP_PUT, .handler = topology_tariff_put_handler};
@@ -2736,6 +2766,8 @@ esp_err_t web_server_start(void)
     httpd_register_uri_handler(server, &data_node_get);
     httpd_register_uri_handler(server, &data_daily_energy_get);
     httpd_register_uri_handler(server, &battery_source_get);
+    httpd_register_uri_handler(server, &cost_now_get);
+    httpd_register_uri_handler(server, &cost_slots_get);
     httpd_register_uri_handler(server, &topology_grid_put);
     httpd_register_uri_handler(server, &topology_solar_put);
     httpd_register_uri_handler(server, &topology_tariff_put);

@@ -34,8 +34,11 @@ char      *node_power_logger_day_json(const char *node_id, const char *date_str)
 esp_err_t  node_power_logger_rollup_hourly(const char *date_str);                    // rolls up every node file for the date
 char      *node_power_logger_hourly_json(const char *node_id, const char *date_str); // caller must free
 
-// Per-stream daily energy (kWh) for the last `days` local dates, today included,
-// oldest first: {"nodes":[{"id","role"}], "days":[{"date","kwh":{"<id>":n}}]}.
+// Per-stream daily energy (kWh) for the last `days` (1..60) local dates, today
+// included, oldest first: {"nodes":[{"id","role"}], "days":[{"date","kwh":{"<id>":n}}]}.
+// Served from history generated in the background, so it does not touch the SD
+// card and today can be up to 5 minutes old. Until the first generation completes
+// it returns {"building":true,"nodes":[],"days":[]}.
 // role is "grid" | "solar" | "load" | "battery". A stream with no file for a day
 // is omitted from that day's kwh object. kWh keeps the raw Matter sign (+ = into
 // the device), so a generating inverter's kWh is negative. Days with a resolved tariff also carry
@@ -43,7 +46,9 @@ char      *node_power_logger_hourly_json(const char *node_id, const char *date_s
 // then carries "currency" (ISO 4217 numeric). Days with grid data also carry
 // "solar_kwh" and "grid_kwh" ({"<loadId>":n,"__unmonitored":n}): each load's
 // energy split by source, with battery discharge attributed by where the stored
-// energy came from. Caller must free.
+// energy came from. Cost charges import the house used at its slot's price and
+// battery discharge at what its grid charge cost (solar is free), so import that
+// charges the battery is paid by the loads it later powers. Caller must free.
 char      *node_power_logger_daily_energy_json(int days);
 
 // Where the energy currently held in the battery came from, per the ledger that
@@ -52,6 +57,34 @@ char      *node_power_logger_daily_energy_json(int days);
 // {"known":false} when the origin is not tracked (no battery, no grid data today,
 // or the battery is down to its reserve). Caller must free.
 char      *node_power_logger_battery_source_json(void);
+
+// What the house is drawing right now and what it costs, priced like the daily
+// cost: import the house uses costs the current tariff slot's price, battery
+// output costs what its grid charge cost (its solar share is free), solar is
+// free; the total is shared across the loads and the unmonitored remainder by
+// their share of consumption. {"available":false} without a live grid reading.
+// Otherwise {"available":true,"complete":bool,"priced":bool,"currency","price",
+//  "consumption_w","import_w","export_w","sources_w":{"grid","solar","battery"},
+//  "cost_per_hour","effective_price","battery_price","battery_charge_cost_per_hour",
+//  "loads":[{"id","name","power_w","cost_per_hour"}],"unmonitored":{"power_w","cost_per_hour"}}.
+// Money is in major currency units; currency/price/cost fields are present only
+// when priced; effective_price (cost per kWh consumed) only when consumption is
+// above zero; battery_price (per kWh it delivers, from the ledger) and
+// battery_charge_cost_per_hour (import going into the battery, not charged to
+// the loads) only with a battery. A load without a reading has no power_w and
+// makes complete false. Caller must free.
+char      *node_power_logger_live_cost_json(void);
+
+// Today per 15-minute tariff slot: energy used and its cost, priced as above,
+// PV generation, and the battery's state of charge:
+// {"date","building":bool,"priced","currency",
+//  "slots":[{"kwh","cost","solar_kwh","soc_pct"} x96]}.
+// cost is absent for slots the tariff does not price; soc_pct (the last reading
+// in the slot) without a battery state-of-charge log. solar_kwh is the inverter's
+// output less battery discharge plus battery charge. Slots still to come are 0.
+// Served from memory, refreshed with the usage history (every 5 minutes);
+// {"building":true} until today has been computed. Caller must free.
+char      *node_power_logger_cost_slots_json(void);
 
 // Hour-by-hour trace of that ledger for one day (today or earlier): the starting
 // ledger, then its state at the end of each local hour, with `held` in the unit
@@ -95,9 +128,14 @@ char      *node_power_logger_usage_forecast_json(const char *date_str);
 char      *node_power_logger_stream_health_json(void);
 
 // Drop the cached cost and solar/grid split for every day from date_str up to
-// yesterday and rebuild them in order from the minute files. Returns the number
-// of days rebuilt, or -1 for a malformed date or one more than 60 days back.
+// yesterday and rebuild them in order from the minute files, then have the usage
+// history regenerate those days in the background. Returns the number of days
+// rebuilt, or -1 for a malformed date or one more than 60 days back.
 int        node_power_logger_recompute_from(const char *date_str);
+
+// True if a stream with this role ("grid" | "solar" | "load" | "battery") is
+// wired in the current topology.
+bool       node_power_logger_has_role(const char *role);
 
 #ifdef __cplusplus
 }
