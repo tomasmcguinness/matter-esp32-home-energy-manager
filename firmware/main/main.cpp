@@ -26,6 +26,9 @@
 #include "tariff.h"
 #include "commodity_price.h"
 #include "openadr_ven.h"
+#include "cJSON.h"
+#include "esp_heap_caps.h"
+#include "subscription_log.h"
 
 #include "esp_netif_net_stack.h"
 
@@ -209,13 +212,35 @@ static void ping_thread_device(void)
     esp_ping_start(ping);
 }
 
+// cJSON's allocations go to PSRAM. A JSON response is thousands of small allocations, every one under
+// CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL, so by default they all come from internal RAM. Internal RAM is
+// the fallback only if PSRAM is full. free() and heap_caps_free() both free from either heap.
+static void *cjson_malloc(size_t size)
+{
+    return heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+}
+
+static void cjson_free(void *ptr)
+{
+    heap_caps_free(ptr);
+}
+
 extern "C" void app_main(void)
 {
+    // Before anything builds JSON.
+    cJSON_Hooks cjson_hooks = {cjson_malloc, cjson_free};
+    cJSON_InitHooks(&cjson_hooks);
+
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     ESP_ERROR_CHECK(sd_card_init());
+
+    // First, so the boot precedes anything else it records. Not fatal: without it there is just no
+    // diagnostics history.
+    if (subscription_log_init() != ESP_OK)
+        ESP_LOGE(TAG, "Failed to start the subscription log");
 
     ESP_ERROR_CHECK(node_manager_init());
     ESP_ERROR_CHECK(device_manager_init());

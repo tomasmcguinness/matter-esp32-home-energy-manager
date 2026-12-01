@@ -18,6 +18,10 @@
 #include "managers/device_manager.h"
 #include "managers/node_manager.h"
 #include "managers/subscription_manager.h"
+#include "bounded_queue_filter.h"
+
+#include <esp_mac.h>
+#include <inet/UDPEndPointImpl.h>
 #include "ws_server.h"
 #include "value_cache.h"
 #include "tariff.h"
@@ -507,8 +511,42 @@ static void app_event_cb(const chip::DeviceLayer::ChipDeviceEvent *event, intptr
     }
 }
 
+// Every UDP packet CHIP receives is posted to its event queue from the lwIP thread, and a full queue
+// aborts. CHIP's ESP32 platform only installs its filter from the Wi-Fi handler, so on Ethernet there
+// is none unless we set it. Must run before esp_matter::start(), which opens the UDP endpoints.
+static void install_udp_queue_filter(void)
+{
+#ifdef CONFIG_ENABLE_ENDPOINT_QUEUE_FILTER
+    static_assert(BoundedQueueFilter::kMaxQueuedPackets + 16 <= CONFIG_MAX_EVENT_QUEUE_SIZE,
+                  "UDP packets must leave room in the CHIP event queue for everything else that posts to it");
+
+    static BoundedQueueFilter s_filter;
+
+    // The MAC CHIP's minimal mDNS derives the hostname from on an Ethernet build.
+    uint8_t mac[6];
+    char hostname[13];
+    esp_err_t err = esp_read_mac(mac, ESP_MAC_ETH);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "UDP queue filter not installed: %s", esp_err_to_name(err));
+        return;
+    }
+    snprintf(hostname, sizeof(hostname), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    if (s_filter.SetMdnsHostName(chip::CharSpan(hostname, 12)) != CHIP_NO_ERROR)
+    {
+        ESP_LOGE(TAG, "UDP queue filter not installed: hostname rejected");
+        return;
+    }
+    chip::Inet::UDPEndPointImpl::SetQueueFilter(&s_filter);
+    ESP_LOGI(TAG, "UDP queue filter installed for host %s", hostname);
+#endif
+}
+
 esp_err_t matter_controller_start(void)
 {
+    install_udp_queue_filter();
+
 #if CONFIG_ENABLE_CHIP_SHELL
     esp_matter::console::diagnostics_register_commands();
     esp_matter::console::wifi_register_commands();
@@ -628,9 +666,10 @@ static void cache_attribute(uint64_t node_id,
 {
     ESP_LOGI(TAG, "Received attribute update for node 0x%016llX, endpoint 0x%04X, cluster 0x%04X, attribute 0x%04X", node_id, path.mEndpointId, path.mClusterId, path.mAttributeId);
 
-    // Nullable attributes (e.g. BatPercentRemaining when SoC is unknown) report
-    // as NULL; nothing to cache, so skip.
+    // NULL means the device has no value to give (SoC unknown, meter unreadable),
+    // so the one we hold is no longer current.
     if (data->GetType() == chip::TLV::kTLVType_Null) {
+        ValueCache::instance().invalidate(node_id, path.mEndpointId, path.mClusterId, path.mAttributeId);
         return;
     }
 
@@ -667,8 +706,9 @@ static void cache_attribute(uint64_t node_id,
 
 // Coalesce the whole ValueCache into a single `attribute_batch` WebSocket frame.
 // Runs on s_ws_broadcast_timer so the UI sees a bounded update rate (one frame per
-// period) instead of one frame per Matter report. Skips the broadcast when there is
-// nothing valid to send.
+// period) instead of one frame per Matter report. An entry whose value has been dropped
+// carries value null, so pages stop showing it as live. Skips the broadcast when there
+// is nothing to send.
 static void on_ws_broadcast_timer(void *arg)
 {
     std::vector<ValueCacheEntry> entries = ValueCache::instance().snapshot();
@@ -678,21 +718,22 @@ static void on_ws_broadcast_timer(void *arg)
     cJSON_AddStringToObject(root, "type", "attribute_batch");
     cJSON *data = cJSON_AddArrayToObject(root, "data");
 
-    size_t valid = 0;
+    size_t sent = 0;
     for (const ValueCacheEntry &e : entries) {
-        if (!e.valid) continue;
+        if (!e.valid && e.last_update_unix == 0) continue; // seeded, never reported
         cJSON *item = cJSON_CreateObject();
         if (!item) continue;
         cJSON_AddNumberToObject(item, "nodeId", (double)e.node_id);
         cJSON_AddNumberToObject(item, "endpointId", e.endpoint_id);
         cJSON_AddNumberToObject(item, "clusterId", e.cluster_id);
         cJSON_AddNumberToObject(item, "attributeId", e.attribute_id);
-        cJSON_AddNumberToObject(item, "value", (double)e.value);
+        if (e.valid) cJSON_AddNumberToObject(item, "value", (double)e.value);
+        else         cJSON_AddNullToObject(item, "value");
         cJSON_AddItemToArray(data, item);
-        valid++;
+        sent++;
     }
 
-    if (valid > 0) {
+    if (sent > 0) {
         char *json = cJSON_PrintUnformatted(root);
         if (json) {
             ws_server_broadcast(json, strlen(json));

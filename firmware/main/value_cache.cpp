@@ -58,6 +58,20 @@ void ValueCache::seed(uint64_t node_id, uint16_t endpoint_id, uint32_t cluster_i
     find_or_claim(node_id, endpoint_id, cluster_id, attribute_id, true);
 }
 
+void ValueCache::invalidate(uint64_t node_id, uint16_t endpoint_id, uint32_t cluster_id, uint32_t attribute_id)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    ValueCacheEntry *e = find_or_claim(node_id, endpoint_id, cluster_id, attribute_id, false);
+    if (e) e->valid = false;
+}
+
+void ValueCache::invalidate_node(uint64_t node_id)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto &e : m_entries)
+        if (e.node_id == node_id) e.valid = false;
+}
+
 std::vector<ValueCacheEntry> ValueCache::snapshot() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);

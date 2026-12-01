@@ -337,8 +337,10 @@ int appliance_profile_train(const char *graph_id, int window_days)
         fclose(f);
     }
 
+    // The top bin holds everything above STANDBY_MAX_W, so it is not a band and cannot be standby: an
+    // appliance that mostly runs above it (a heat pump in winter) would otherwise idle at 2 kW.
     int mode_bin = 0;
-    for (int b = 1; b < STANDBY_NBINS; b++)
+    for (int b = 1; b < STANDBY_NBINS - 1; b++)
         if (hist[b] > hist[mode_bin]) mode_bin = b;
     // Centre of the modal band, in mW. A mode in the lowest band (0..STANDBY_BIN_W)
     // means the appliance is effectively off when idle, so report a standby of 0.

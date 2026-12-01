@@ -3,6 +3,8 @@
 #include "matter_controller.h"
 #include "tariff.h"
 #include "appliance_state.h"
+#include "subscription_log.h"
+#include "value_cache.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -27,19 +29,17 @@ static const char *TAG = "subscription_manager";
 #define SUBSCRIPTION_TASK_STACK    4096
 #define SUBSCRIPTION_TASK_PRIORITY 5
 
-// Minimum interval between subscription attempts. A node that keeps failing re-queues itself
-// immediately, so without this the worker would spin on an unreachable device.
+// Minimum interval between subscription attempts, so a burst of triggers is spread out.
 #define SUBSCRIBE_PACING_MS 1000
 
 // How often to look for nodes that ought to have a subscription but don't. The sweep runs on this
-// schedule whether or not the queue is busy: a device that keeps failing re-queues itself after
-// every attempt, which would otherwise keep the queue from ever going idle long enough to sweep.
+// schedule whether or not the queue is busy, since a device that keeps failing would otherwise keep
+// the queue from ever going idle long enough to sweep.
 #define SWEEP_INTERVAL_MS 60000
 
 // Subscription attempts allowed in flight at once. Each holds a CASE session-setup slot until it
-// resolves; the controller has CHIP_CONFIG_CONTROLLER_MAX_ACTIVE_CASE_CLIENTS (16) of those and
-// CHIP_CONFIG_CONTROLLER_MAX_ACTIVE_DEVICES (8) operational session setups, shared with reads, ICD
-// check-ins, interrogation and commissioning. Four leaves most of both for everything else.
+// resolves; the controller has CHIP_CONFIG_CONTROLLER_MAX_ACTIVE_CASE_CLIENTS (16) of those, shared
+// with reads, ICD check-ins, interrogation and commissioning. Four leaves most for everything else.
 #define MAX_ATTEMPTS_IN_FLIGHT 4
 
 // An attempt that has not reported back after this long gives up its slot anyway. Normally every
@@ -50,6 +50,13 @@ static const char *TAG = "subscription_manager";
 
 // How often the worker rechecks for a free slot while all of them are in use.
 #define SLOT_POLL_MS 250
+
+// How long a node that failed to subscribe waits before it is tried again. The usual causes -- the
+// node is unreachable, or CHIP is out of sessions -- have not gone a second later.
+#define RETRY_DELAY_MS 30000
+
+// How often the worker wakes to release retries that have come due, while the queue is empty.
+#define RETRY_POLL_MS 1000
 
 // Requested subscription reporting intervals. The server may negotiate a smaller MaxInterval.
 #define SUBSCRIBE_MIN_INTERVAL 1
@@ -129,8 +136,33 @@ static bool mark_node_has_no_subscription(uint64_t node_id, uint32_t subscriptio
     }
     xSemaphoreGive(s_state_mutex);
 
-    if (create_new_subscription) device_manager_mark_unsubscribed(node_id);
+    if (create_new_subscription)
+    {
+        device_manager_mark_unsubscribed(node_id);
+
+        // A reading does not outlive its subscription: nothing would update it, and the power logger
+        // would record it as live every minute. The next priming report restores it.
+        ValueCache::instance().invalidate_node(node_id);
+    }
     return create_new_subscription;
+}
+
+static bool node_has_subscription(uint64_t node_id, uint32_t subscription_id)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    node_state_t *node = find_node_locked(node_id, false);
+    bool has = node && node->has_subscription && node->subscription_id == subscription_id;
+    xSemaphoreGive(s_state_mutex);
+    return has;
+}
+
+// Clears only the pending flag, leaving any live subscription (and its readings) alone.
+static void clear_pending(uint64_t node_id)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    node_state_t *node = find_node_locked(node_id, false);
+    if (node) node->is_subscription_pending = false;
+    xSemaphoreGive(s_state_mutex);
 }
 
 static bool node_is_icd(uint64_t node_id)
@@ -220,6 +252,16 @@ static SemaphoreHandle_t s_slots_mutex = NULL;
 static attempt_slot_t    s_slots[MAX_ATTEMPTS_IN_FLIGHT];
 static QueueHandle_t     s_queue = NULL;
 
+// Nodes waiting out RETRY_DELAY_MS before they go back on the queue. Written from the CHIP task and
+// read by the worker, so also only touched under s_slots_mutex.
+struct deferred_retry_t {
+    uint64_t   node_id; // 0 when the entry is free
+    TickType_t due;
+};
+static deferred_retry_t  s_deferred[MAX_NODES];
+
+static esp_err_t enqueue_subscription_after_failure(uint64_t node_id);
+
 // Frees any slot held longer than ATTEMPT_TIMEOUT_MS. Caller holds s_slots_mutex.
 static void reclaim_expired_slots_locked(void)
 {
@@ -234,6 +276,7 @@ static void reclaim_expired_slots_locked(void)
             // Nothing will retry a node still marked pending, so clear that too and let the sweep
             // pick it up again.
             mark_node_has_no_subscription(s_slots[i].node_id, 0);
+            subscription_log_record(s_slots[i].node_id, SUBLOG_ATTEMPT_LOST, 0);
 
             s_slots[i].node_id = 0;
         }
@@ -307,6 +350,7 @@ static void node_subscription_established_cb(uint64_t remote_node_id, uint32_t s
     ESP_LOGI(TAG, "Successfully subscribed, node 0x%016llX, subscription id 0x%08" PRIX32, remote_node_id, subscription_id);
 
     mark_node_has_subscription(remote_node_id, subscription_id);
+    subscription_log_record(remote_node_id, SUBLOG_ESTABLISHED, 0);
 
     // The attempt has resolved, so its in-flight slot can go to the next queued node.
     subscription_attempt_finished(remote_node_id);
@@ -316,16 +360,28 @@ static void node_subscription_terminated_cb(uint64_t remote_node_id, uint32_t su
 {
     ESP_LOGI(TAG, "Subscription terminated, node 0x%016llX, subscription id 0x%08" PRIX32, remote_node_id, subscription_id);
 
+    // Read before the mark clears it: an established subscription ending is a drop, while id 0 is an
+    // attempt that never got that far.
+    bool was_subscribed = subscription_id != 0 && node_has_subscription(remote_node_id, subscription_id);
+
     bool create_new_subscription = mark_node_has_no_subscription(remote_node_id, subscription_id);
+
+    // Nothing to log when the node has already replaced this subscription.
+    if (create_new_subscription)
+    {
+        subscription_log_record(remote_node_id, was_subscribed ? SUBLOG_TERMINATED : SUBLOG_ATTEMPT_FAILED, 0);
+    }
 
     // Also how an attempt ends that connected but never got as far as establishing -- esp-matter
     // reports that as a termination with subscription id 0. A no-op after an established one.
     subscription_attempt_finished(remote_node_id);
 
-    // The node might still have an active subscription, so only establish another if necessary.
+    // The node might still have an active subscription, so only establish another if necessary. A
+    // drop is usually brief, so it is retried at once; a failed attempt waits.
     if (create_new_subscription)
     {
-        enqueue_subscription(remote_node_id);
+        if (was_subscribed) enqueue_subscription(remote_node_id);
+        else                enqueue_subscription_after_failure(remote_node_id);
     }
 }
 
@@ -340,6 +396,7 @@ static void node_subscribe_failed_cb(void *ctx, const ScopedNodeId &peer_id, CHI
     // Clear both has_subscription and is_subscription_pending, otherwise the node looks like it
     // still has an attempt in flight and nothing will ever retry it.
     mark_node_has_no_subscription(node_id, 0);
+    subscription_log_record(node_id, SUBLOG_ATTEMPT_FAILED, error.AsInteger());
 
     subscription_attempt_finished(node_id);
 
@@ -347,7 +404,7 @@ static void node_subscribe_failed_cb(void *ctx, const ScopedNodeId &peer_id, CHI
     refresh_icd_flag(node_id);
     if (!node_is_icd(node_id))
     {
-        enqueue_subscription(node_id);
+        enqueue_subscription_after_failure(node_id);
     }
 }
 
@@ -508,6 +565,12 @@ static void send_subscription(intptr_t arg)
  */
 static void sweep_for_unsubscribed_nodes(void)
 {
+    // Here as well as in claim_slot(): an attempt that never reports back leaves its node pending, and
+    // the sweep skips pending nodes, so it would otherwise stay down until another node made an attempt.
+    xSemaphoreTake(s_slots_mutex, portMAX_DELAY);
+    reclaim_expired_slots_locked();
+    xSemaphoreGive(s_slots_mutex);
+
     uint64_t nodes[MAX_NODES];
     size_t n = wanted_nodes(nodes, MAX_NODES);
 
@@ -528,6 +591,31 @@ static void sweep_for_unsubscribed_nodes(void)
     }
 }
 
+// Puts every node whose retry delay has run out back on the queue.
+static void release_due_retries(void)
+{
+    uint64_t due[MAX_NODES];
+    size_t count = 0;
+
+    xSemaphoreTake(s_slots_mutex, portMAX_DELAY);
+    TickType_t now = xTaskGetTickCount();
+    for (auto &d : s_deferred)
+    {
+        // Signed difference, so a due time the tick count has wrapped past still counts as due.
+        if (d.node_id != 0 && (int32_t)(now - d.due) >= 0)
+        {
+            due[count++] = d.node_id;
+        }
+    }
+    xSemaphoreGive(s_slots_mutex);
+
+    // Outside the lock: enqueue_subscription takes it again, and takes the node off the table.
+    for (size_t i = 0; i < count; i++)
+    {
+        enqueue_subscription(due[i]);
+    }
+}
+
 static void subscription_task(void *arg)
 {
     ESP_LOGI(TAG, "Subscription worker started");
@@ -536,17 +624,17 @@ static void subscription_task(void *arg)
 
     while (true)
     {
-        TickType_t since_sweep = xTaskGetTickCount() - last_sweep;
-        if (since_sweep >= pdMS_TO_TICKS(SWEEP_INTERVAL_MS))
+        release_due_retries();
+
+        if ((xTaskGetTickCount() - last_sweep) >= pdMS_TO_TICKS(SWEEP_INTERVAL_MS))
         {
             sweep_for_unsubscribed_nodes();
-            last_sweep  = xTaskGetTickCount();
-            since_sweep = 0;
+            last_sweep = xTaskGetTickCount();
         }
 
         uint64_t node_id = 0;
 
-        if (xQueueReceive(s_queue, &node_id, pdMS_TO_TICKS(SWEEP_INTERVAL_MS) - since_sweep) == pdTRUE)
+        if (xQueueReceive(s_queue, &node_id, pdMS_TO_TICKS(RETRY_POLL_MS)) == pdTRUE)
         {
             // State may have moved on while the request sat in the queue.
             if (!node_is_wanted(node_id))
@@ -564,6 +652,7 @@ static void subscription_task(void *arg)
             if (subscribed)
             {
                 ESP_LOGI(TAG, "Node 0x%016llX already subscribed; skipping", node_id);
+                clear_pending(node_id);
                 continue;
             }
 
@@ -583,7 +672,7 @@ static void subscription_task(void *arg)
 
             vTaskDelay(pdMS_TO_TICKS(SUBSCRIBE_PACING_MS));
         }
-        // A timeout just means the next sweep is due; the top of the loop runs it.
+        // A timeout just means it is time to look for due retries and sweeps; the top of the loop does.
     }
 }
 
@@ -595,10 +684,24 @@ esp_err_t enqueue_subscription(uint64_t node_id)
         return ESP_ERR_INVALID_STATE;
     }
 
+    // Asked for now, so a delayed retry still waiting is replaced by this one. Such a node is pending
+    // without being queued or in flight.
+    bool was_deferred = false;
+    xSemaphoreTake(s_slots_mutex, portMAX_DELAY);
+    for (auto &d : s_deferred)
+    {
+        if (d.node_id == node_id)
+        {
+            d.node_id    = 0;
+            was_deferred = true;
+        }
+    }
+    xSemaphoreGive(s_slots_mutex);
+
     // Marking it pending is also what stops the sweep queueing the same node again.
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     node_state_t *node = find_node_locked(node_id, true);
-    bool already_pending = node && node->is_subscription_pending;
+    bool already_pending = node && node->is_subscription_pending && !was_deferred;
     if (node) node->is_subscription_pending = true;
     xSemaphoreGive(s_state_mutex);
 
@@ -617,7 +720,7 @@ esp_err_t enqueue_subscription(uint64_t node_id)
     {
         // Clear the flag again, otherwise the node would look permanently in-flight and the sweep
         // would never pick it back up.
-        mark_node_has_no_subscription(node_id, 0);
+        clear_pending(node_id);
 
         ESP_LOGW(TAG, "Subscription queue full; dropped node 0x%016llX (the sweep will retry)", node_id);
         return ESP_ERR_NO_MEM;
@@ -625,6 +728,41 @@ esp_err_t enqueue_subscription(uint64_t node_id)
 
     ESP_LOGI(TAG, "Queued subscription for node 0x%016llX", node_id);
 
+    return ESP_OK;
+}
+
+// Queue a node again once RETRY_DELAY_MS has passed. It stays pending while it waits, so the sweep
+// leaves it alone.
+static esp_err_t enqueue_subscription_after_failure(uint64_t node_id)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    node_state_t *node = find_node_locked(node_id, true);
+    if (node) node->is_subscription_pending = true;
+    xSemaphoreGive(s_state_mutex);
+    if (!node) return ESP_ERR_NO_MEM;
+
+    xSemaphoreTake(s_slots_mutex, portMAX_DELAY);
+    deferred_retry_t *slot = nullptr;
+    for (auto &d : s_deferred)
+    {
+        if (d.node_id == node_id) { slot = &d; break; }
+        if (d.node_id == 0 && !slot) slot = &d;
+    }
+    if (slot)
+    {
+        slot->node_id = node_id;
+        slot->due     = xTaskGetTickCount() + pdMS_TO_TICKS(RETRY_DELAY_MS);
+    }
+    xSemaphoreGive(s_slots_mutex);
+
+    if (!slot)
+    {
+        // Cannot happen while the table is as big as the node table; let the sweep retry it.
+        clear_pending(node_id);
+        return ESP_ERR_NO_MEM;
+    }
+
+    ESP_LOGI(TAG, "Retrying subscription for node 0x%016llX in %d s", node_id, RETRY_DELAY_MS / 1000);
     return ESP_OK;
 }
 

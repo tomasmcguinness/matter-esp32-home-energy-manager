@@ -16,7 +16,7 @@ struct ValueCacheEntry {
     uint32_t cluster_id;
     uint32_t attribute_id;
     int64_t  value;             // raw attribute value as delivered (e.g. mW, mV, mA)
-    bool     valid;             // false until first real update (seeded entries start invalid)
+    bool     valid;             // false until the first update, and after invalidate()
     uint32_t last_update_unix;  // time of last put() for this entry
 };
 
@@ -31,6 +31,12 @@ public:
     // Create an entry for a key if absent, leaving it invalid (no value yet).
     void seed(uint64_t node_id, uint16_t endpoint_id, uint32_t cluster_id,
               uint32_t attribute_id);
+
+    // Drop the value held for a key, or for every key of a node, keeping the entries. Used when the
+    // value can no longer be trusted: the device reported null, or its subscription ended. The next
+    // put() restores it. last_update_unix is kept, which tells a dropped value from one never seen.
+    void invalidate(uint64_t node_id, uint16_t endpoint_id, uint32_t cluster_id, uint32_t attribute_id);
+    void invalidate_node(uint64_t node_id);
 
     // Copy of all entries.
     std::vector<ValueCacheEntry> snapshot() const;

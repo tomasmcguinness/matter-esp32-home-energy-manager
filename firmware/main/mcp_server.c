@@ -234,7 +234,7 @@ static tool_result_t tool_recompute_days(const cJSON *args)
     const char *from = arg_str(args, "from_date");
     if (!is_date(from)) return result_error("from_date is required, as YYYY-MM-DD");
     int days = node_power_logger_recompute_from(from);
-    if (days < 0) return result_error("from_date must be within the last 60 days");
+    if (days < 0) return result_error("from_date must be within the last 90 days");
 
     char body[64];
     snprintf(body, sizeof(body), "{\"days_rebuilt\":%d}", days);
@@ -360,7 +360,7 @@ static const tool_t TOOLS[] = {
       "them from the logged minute data. Use after a fix to the split or tariff. Raw data is not touched. "
       "get_daily_energy catches up in the background shortly afterwards.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"from_date\":{\"type\":\"string\",\"description\":\"First day to rebuild, YYYY-MM-DD, at most 60 days back.\"}},"
+      "\"from_date\":{\"type\":\"string\",\"description\":\"First day to rebuild, YYYY-MM-DD, at most 90 days back.\"}},"
       "\"required\":[\"from_date\"]}",
       false, tool_recompute_days },
     { "refresh_forecast",

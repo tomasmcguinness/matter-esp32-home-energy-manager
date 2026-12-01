@@ -101,7 +101,10 @@ type ValueEntry = { clusterId: number; attributeId: number; value: number }
 
 // Map a single attribute (cluster + attribute id) to the PowerMeasurement field it sets.
 // Shared by the initial /api/nodes hydration and live websocket updates.
-function powerFromAttribute(clusterId: number, attributeId: number, value: number): PowerMeasurement {
+// A null value means the reading was dropped (the device disconnected or reported null);
+// the key is then present but undefined, so merging it clears the old reading.
+function powerFromAttribute(clusterId: number, attributeId: number, rawValue: number | null): PowerMeasurement {
+  const value = rawValue ?? undefined
   const pm: PowerMeasurement = {}
   if (clusterId === EPM_CLUSTER) {
     if (attributeId === EPM_VOLTAGE) pm.voltage = value
@@ -113,8 +116,10 @@ function powerFromAttribute(clusterId: number, attributeId: number, value: numbe
 
 // Map a Power Source BatPercentRemaining report to a 0..100 state of charge, or
 // undefined for any other attribute. Half-percent units are halved and clamped.
-function batteryPercentFromAttribute(clusterId: number, attributeId: number, value: number): number | undefined {
+// null when the reading was dropped.
+function batteryPercentFromAttribute(clusterId: number, attributeId: number, value: number | null): number | null | undefined {
   if (clusterId === POWER_SOURCE_CLUSTER && attributeId === BAT_PERCENT_REMAINING) {
+    if (value === null) return null
     console.log('PowerSource update received!')
     return Math.max(0, Math.min(100, value / 2))
   }
@@ -737,13 +742,13 @@ function Topology() {
     // shapes share a path. Accumulate per measured endpoint first, then apply the
     // whole batch in a single setNodes / setEdges pass — one render per frame
     // instead of one render per attribute.
-    type AttrEntry = { nodeId: number; endpointId: number; clusterId: number; attributeId: number; value: number }
+    type AttrEntry = { nodeId: number; endpointId: number; clusterId: number; attributeId: number; value: number | null }
     const entries: AttrEntry[] = msg.type === 'attribute_batch'
       ? (msg.data as AttrEntry[])
       : [msg.data as AttrEntry]
 
     const powerByKey = new Map<string, PowerMeasurement>()
-    const batteryByKey = new Map<string, number>()
+    const batteryByKey = new Map<string, number | null>()
     for (const d of entries) {
       const key = `${d.nodeId}:${d.endpointId}`
       const pm = powerFromAttribute(d.clusterId, d.attributeId, d.value)
@@ -761,13 +766,14 @@ function Topology() {
       if (!power && battery === undefined) return n
       const standbyW = standbyByNodeId.current.get(n.id)
       const status = power?.power !== undefined && standbyW !== undefined ? loadStatus(power.power, standbyW) : undefined
+      const powerDropped = power !== undefined && 'power' in power && power.power === undefined
       return {
         ...n,
         data: {
           ...n.data,
           ...(power ? { power: { ...(n.data.power ?? {}), ...power } } : {}),
-          ...(battery !== undefined ? { batteryPercent: battery } : {}),
-          ...(status ? { status } : {}),
+          ...(battery !== undefined ? { batteryPercent: battery ?? undefined } : {}),
+          ...(status || powerDropped ? { status } : {}),
         },
       }
     }))
@@ -778,7 +784,7 @@ function Topology() {
       const powerByRfId = new Map<string, PowerMeasurement>()
       for (const n of getNodes()) {
         const power = powerByKey.get(`${n.data.nodeId}:${n.data.endpointId}`)
-        if (power && power.power !== undefined) powerByRfId.set(n.id, power)
+        if (power && 'power' in power) powerByRfId.set(n.id, power)
       }
       if (powerByRfId.size > 0) {
         const subCuIds = subCuIdsOf(getNodes())
@@ -790,7 +796,9 @@ function Topology() {
           if (!power) return e
           const standbyW = standbyByNodeId.current.get(meteredId)
           const idle = standbyW !== undefined && loadStatus(power.power, standbyW) !== 'running'
-          const kw = edgeKw(e, meteredId, power.power!)
+          if (power.power === undefined)
+            return { ...e, data: { ...(e.data ?? {}), kw: undefined, meteredKw: undefined, idle: false } }
+          const kw = edgeKw(e, meteredId, power.power)
           return { ...e, data: { ...(e.data ?? {}), kw, meteredKw: kw, idle } }
         }), subCuIds))
       }

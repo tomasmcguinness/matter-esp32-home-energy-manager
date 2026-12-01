@@ -399,8 +399,11 @@ void tariff_refresh_source(void)
         cJSON_Delete(root);
     }
 
+    bool replaced = false; // an assigned source went away, so its forecast no longer applies
+    {
     std::lock_guard<std::mutex> lock(s_mutex);
     bool changed = found != s_has_source || node != s_node_id || ep != s_endpoint_id;
+    replaced = changed && s_has_source;
     s_has_source  = found;
     s_node_id     = node;
     s_endpoint_id = ep;
@@ -417,6 +420,8 @@ void tariff_refresh_source(void)
         if (found) ESP_LOGI(TAG, "Tariff source: node 0x%016llX endpoint %u", (unsigned long long)node, ep);
         else       ESP_LOGI(TAG, "No tariff source assigned");
     }
+    }
+    if (replaced) commodity_price_drop_forecast();
 }
 
 bool tariff_get_source(uint64_t *node_id, uint16_t *endpoint_id)
@@ -458,9 +463,8 @@ static bool load_tariff_file(const char *date_str, tariff_day_t *out)
 
 // The Commodity Tariff schedule, with every slot recorded from Commodity Price
 // laid over it: the recorded price is what was actually charged.
-bool tariff_load_day(const char *date_str, tariff_day_t *out)
+static bool load_known(const char *date_str, tariff_day_t *out)
 {
-    if (!valid_date(date_str) || !out) return false;
     bool have_tariff = load_tariff_file(date_str, out);
 
     tariff_day_t recorded;
@@ -481,6 +485,21 @@ bool tariff_load_day(const char *date_str, tariff_day_t *out)
     return true;
 }
 
+// As load_known(), with any slot it leaves blank priced from the provider's forecast, which filled[]
+// marks.
+static bool load_day(const char *date_str, tariff_day_t *out, bool filled[TARIFF_SLOTS])
+{
+    if (!valid_date(date_str) || !out) return false;
+    bool have = load_known(date_str, out);
+    return commodity_price_fill_from_forecast(date_str, out, have, filled);
+}
+
+bool tariff_load_day(const char *date_str, tariff_day_t *out)
+{
+    bool filled[TARIFF_SLOTS];
+    return load_day(date_str, out, filled);
+}
+
 char *tariff_day_json(const char *date_str)
 {
     cJSON *root = cJSON_CreateObject();
@@ -493,9 +512,16 @@ char *tariff_day_json(const char *date_str)
         if (!s_label.empty()) cJSON_AddStringToObject(root, "label", s_label.c_str());
     }
 
+    if (tariff_get_source(nullptr, nullptr)) {
+        cJSON_AddNumberToObject(root, "disconnected_min", commodity_price_disconnected_minutes());
+        int64_t until = commodity_price_forecast_until();
+        if (until > 0 && until != INT64_MAX) cJSON_AddNumberToObject(root, "forecast_until", (double)until);
+    }
+
     tariff_day_t day;
+    bool filled[TARIFF_SLOTS];
     cJSON *slots = cJSON_AddArrayToObject(root, "slots");
-    if (tariff_load_day(date_str, &day)) {
+    if (load_day(date_str, &day, filled)) {
         cJSON_AddNumberToObject(root, "currency", day.currency);
         cJSON_AddNumberToObject(root, "decimals", day.decimals);
         cJSON_AddNumberToObject(root, "unit", day.unit);
@@ -503,6 +529,9 @@ char *tariff_day_json(const char *date_str)
             if (day.price[i] == TARIFF_NO_PRICE) cJSON_AddItemToArray(slots, cJSON_CreateNull());
             else cJSON_AddItemToArray(slots, cJSON_CreateNumber((double)day.price[i]));
         }
+        cJSON *forecast = cJSON_AddArrayToObject(root, "forecast_slots");
+        for (int i = 0; i < TARIFF_SLOTS; i++)
+            if (filled[i]) cJSON_AddItemToArray(forecast, cJSON_CreateNumber(i));
     }
 
     char *json = cJSON_PrintUnformatted(root);

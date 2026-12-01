@@ -42,11 +42,14 @@ void tariff_refresh_source(void);
 // false when no tariff node is wired to the consumer unit.
 bool tariff_get_source(uint64_t *node_id, uint16_t *endpoint_id);
 
-// Load a resolved day from the SD card. Returns false if there is no file.
+// Load a day's prices: recorded ones, then the schedule, then the provider's forecast for whatever is
+// still blank. Returns false when nothing prices it.
 bool tariff_load_day(const char *date_str, tariff_day_t *out);
 
 // {"date","currency","decimals","unit","provider","label","slots":[n|null x96]}
-// Slots are null when the day has no file. Caller must free.
+// Slots are null when nothing prices them; forecast_slots lists those priced from the provider's
+// forecast. With a source assigned: disconnected_min (0 while it is subscribed) and forecast_until
+// (Unix seconds, absent when open-ended or there is no forecast). Caller must free.
 char *tariff_day_json(const char *date_str);
 
 #ifdef __cplusplus

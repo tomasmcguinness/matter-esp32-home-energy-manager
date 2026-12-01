@@ -11,10 +11,30 @@ export type TariffDay = {
   currency?: number // ISO 4217 numeric
   decimals?: number // slot value / 10^decimals = price per kWh in currency units
   unit?: number     // 0 = kWh, 1 = kVAh
+  forecast_slots?: number[] // slots priced from the provider's forecast, not recorded
+  disconnected_min?: number // minutes the provider has been unreachable, 0 while connected
+  forecast_until?: number   // Unix seconds its forecast runs to
   slots: (number | null)[] // 96 x 15-minute prices; empty when the day has no tariff
 }
 
 export const SLOT_MINUTES = 15
+
+// How long a provider may be unreachable before it is worth saying so.
+const DISCONNECTED_WARN_MIN = 15
+
+// A warning when the tariff provider cannot be reached, or null.
+export function providerWarning(day: TariffDay | null): string | null {
+  const min = day?.assigned ? day.disconnected_min ?? 0 : 0
+  if (!day || min < DISCONNECTED_WARN_MIN) return null
+  const age = min < 120 ? `${min} minutes` : min < 48 * 60 ? `${Math.floor(min / 60)} hours` : `${Math.floor(min / 1440)} days`
+  const now = Date.now() / 1000
+  const rest = day.forecast_until === undefined
+    ? ''
+    : day.forecast_until > now
+      ? ` Prices come from its saved forecast, which runs to ${new Date(day.forecast_until * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}.`
+      : ' Its saved forecast has run out, so new prices are not being recorded.'
+  return `The tariff provider has been disconnected for ${age}.${rest}`
+}
 
 // Matter carries currency as the ISO 4217 numeric code; Intl needs the alpha code.
 const ISO_4217: Record<number, string> = {

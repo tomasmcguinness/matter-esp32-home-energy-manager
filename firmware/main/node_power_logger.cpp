@@ -1533,6 +1533,8 @@ char *node_power_logger_stream_health_json(void)
     return json; // caller must free
 }
 
+static constexpr size_t kMaxRecomputeDays = 90;
+
 static int recompute_days(const char *date_str)
 {
     char date[16], today[11];
@@ -1541,24 +1543,27 @@ static int recompute_days(const char *date_str)
     if (!sanitize_token(date_str, date, sizeof(date)) || strlen(date) != 10 || !local_day_start(date, &t))
         return -1;
 
-    // Later days chain their battery ledger from earlier ones, so every cache
-    // from `date` up to yesterday is dropped before any is rebuilt.
     std::vector<std::string> days;
     char d[11];
     snprintf(d, sizeof(d), "%s", date);
     while (strcmp(d, today) < 0) {
-        if (days.size() >= 60) return -1;
+        if (days.size() >= kMaxRecomputeDays) return -1;
         days.push_back(d);
-        char path[64];
-        cost_path(d, path, sizeof(path));
-        unlink(path);
-        split_path(d, path, sizeof(path));
-        unlink(path);
         char next[11];
         if (!date_add(d, 1, next, sizeof(next))) return -1;
         snprintf(d, sizeof(d), "%s", next);
     }
     if (days.empty()) return 0;
+
+    // Later days chain their battery ledger from earlier ones, so every cache
+    // from `date` up to yesterday is dropped before any is rebuilt.
+    for (const auto &day : days) {
+        char path[64];
+        cost_path(day.c_str(), path, sizeof(path));
+        unlink(path);
+        split_path(day.c_str(), path, sizeof(path));
+        unlink(path);
+    }
 
     std::vector<stream_info_t> streams = snapshot_streams();
     battery_ledger_t ledger = ledger_before(days[0].c_str());

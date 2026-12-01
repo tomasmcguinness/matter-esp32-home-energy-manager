@@ -1,4 +1,6 @@
 #include "device_manager.h"
+#include "subscription_log.h"
+#include "value_cache.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -553,6 +555,8 @@ esp_err_t device_manager_remove_device(uint64_t node_id)
         ++it;
     }
     xSemaphoreGive(s_mutex);
+    ValueCache::instance().invalidate_node(node_id);
+    subscription_log_record(node_id, SUBLOG_REMOVED, 0);
     return device_manager_persist();
 }
 

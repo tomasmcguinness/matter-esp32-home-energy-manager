@@ -409,7 +409,7 @@ function Appliances() {
   // The firmware broadcasts its whole value cache every second. When a linked
   // device's state, program or phase changes, re-read that appliance's profile,
   // which carries the labels the raw attribute values don't.
-  const lastLive = useRef(new Map<string, number>())
+  const lastLive = useRef(new Map<string, number | null>())
   const appliancesRef = useRef(appliances)
   useEffect(() => { appliancesRef.current = appliances }, [appliances])
   const refreshOne = useCallback((graphId: string) => {
@@ -420,7 +420,7 @@ function Appliances() {
   }, [])
   useWebSocket(useCallback((msg: WsMessage) => {
     if (msg.type !== 'attribute_batch') return
-    type AttrEntry = { nodeId: number; endpointId: number; clusterId: number; attributeId: number; value: number }
+    type AttrEntry = { nodeId: number; endpointId: number; clusterId: number; attributeId: number; value: number | null }
     const changed = new Set<string>()
     for (const e of msg.data as AttrEntry[]) {
       if (!LIVE_CLUSTERS.has(e.clusterId)) continue

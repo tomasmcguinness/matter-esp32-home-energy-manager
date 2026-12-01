@@ -130,7 +130,7 @@ char      *node_power_logger_stream_health_json(void);
 // Drop the cached cost and solar/grid split for every day from date_str up to
 // yesterday and rebuild them in order from the minute files, then have the usage
 // history regenerate those days in the background. Returns the number of days
-// rebuilt, or -1 for a malformed date or one more than 60 days back.
+// rebuilt, or -1 for a malformed date or one more than 90 days back.
 int        node_power_logger_recompute_from(const char *date_str);
 
 // True if a stream with this role ("grid" | "solar" | "load" | "battery") is

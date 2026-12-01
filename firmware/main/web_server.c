@@ -1,3 +1,5 @@
+#include "commodity_price.h"
+#include "subscription_log.h"
 #include "web_server.h"
 
 #include <stdlib.h>
@@ -1442,6 +1444,89 @@ static esp_err_t tariff_get_handler(httpd_req_t *req)
     return err;
 }
 
+// PUT {"from","to","currency","rates":[{"start":"HH:MM","price":6.6}]}: replace the recorded prices of
+// those days. rates is the tariff provider's schedule format: prices in minor units (pence) per kWh,
+// starts increasing from 00:00, here on 15-minute boundaries.
+static esp_err_t tariff_recorded_put_handler(httpd_req_t *req)
+{
+    if (req->content_len <= 0 || req->content_len > MAX_POST_BODY)
+    {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body");
+        return ESP_FAIL;
+    }
+    char body[MAX_POST_BODY + 1];
+    int received = 0;
+    while (received < (int)req->content_len)
+    {
+        int r = httpd_req_recv(req, body + received, req->content_len - received);
+        if (r <= 0)
+        {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Recv failed");
+            return ESP_FAIL;
+        }
+        received += r;
+    }
+    body[received] = '\0';
+
+    cJSON *json = cJSON_Parse(body);
+    cJSON *from = cJSON_GetObjectItemCaseSensitive(json, "from");
+    cJSON *to = cJSON_GetObjectItemCaseSensitive(json, "to");
+    cJSON *currency = cJSON_GetObjectItemCaseSensitive(json, "currency");
+    cJSON *rates = cJSON_GetObjectItemCaseSensitive(json, "rates");
+
+    int64_t price[TARIFF_SLOTS];
+    int slot = 0; // slots before this one are filled, except by the rate still open
+    int64_t current = 0;
+    bool ok = cJSON_IsString(from) && cJSON_IsString(to) && cJSON_IsNumber(currency) &&
+              currency->valueint > 0 && currency->valueint < 1000 && cJSON_IsArray(rates) &&
+              cJSON_GetArraySize(rates) > 0;
+    bool first = true;
+    cJSON *rate = NULL;
+    if (ok) cJSON_ArrayForEach(rate, rates)
+    {
+        cJSON *start = cJSON_GetObjectItemCaseSensitive(rate, "start");
+        cJSON *value = cJSON_GetObjectItemCaseSensitive(rate, "price");
+        int h = 0, m = 0;
+        char extra;
+        ok = cJSON_IsString(start) && cJSON_IsNumber(value) && value->valuedouble >= 0 && value->valuedouble < 1000 &&
+             sscanf(start->valuestring, "%d:%d%c", &h, &m, &extra) == 2 && h >= 0 && h < 24 && m >= 0 && m < 60 &&
+             m % TARIFF_SLOT_MINUTES == 0;
+        if (!ok) break;
+        int at = (h * 60 + m) / TARIFF_SLOT_MINUTES;
+        ok = first ? at == 0 : at > slot;
+        if (!ok) break;
+        for (int i = slot; i < at; i++) price[i] = current;
+        slot = at;
+        current = llround(value->valuedouble * 1000.0); // pence -> major unit x 10^5
+        first = false;
+    }
+    if (!ok)
+    {
+        cJSON_Delete(json);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad from/to/currency/rates");
+        return ESP_FAIL;
+    }
+    for (int i = slot; i < TARIFF_SLOTS; i++) price[i] = current;
+
+    int days = 0;
+    esp_err_t err = commodity_price_repair(from->valuestring, to->valuestring, price,
+                                           (uint16_t)currency->valueint, 5, &days);
+    cJSON_Delete(json);
+    if (err == ESP_ERR_INVALID_ARG)
+    {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad date range");
+        return ESP_FAIL;
+    }
+    if (err != ESP_OK)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD write failed part-way");
+        return ESP_FAIL;
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "days_written", days);
+    return send_json(req, root, 200);
+}
+
 static void topology_solar_build_children(uint64_t matter_node_id, uint16_t solar_ep_id,
                                           float inv_x, float inv_y)
 {
@@ -2673,7 +2758,7 @@ esp_err_t web_server_start(void)
     config.lru_purge_enable = true;
     config.uri_match_fn = uri_match_segments;
     config.stack_size = 12288;
-    config.max_uri_handlers = 64; // 62 in use: 54 here, 5 companion, 2 MCP, 1 websocket
+    config.max_uri_handlers = 72; // 64 in use: 56 here, 5 companion, 2 MCP, 1 websocket
     config.max_resp_headers = 20;
     // TCP keep-alive reaps clients that vanish without closing (sleeping tabs,
     // locked phones). Otherwise a dead WebSocket client's socket lingers and every
@@ -2717,6 +2802,7 @@ esp_err_t web_server_start(void)
     const httpd_uri_t topology_solar_put = {.uri = "/api/topology/solar", .method = HTTP_PUT, .handler = topology_solar_put_handler};
     const httpd_uri_t topology_tariff_put = {.uri = "/api/topology/tariff", .method = HTTP_PUT, .handler = topology_tariff_put_handler};
     const httpd_uri_t tariff_get = {.uri = "/api/tariff", .method = HTTP_GET, .handler = tariff_get_handler};
+    const httpd_uri_t tariff_recorded_put = {.uri = "/api/tariff/recorded", .method = HTTP_PUT, .handler = tariff_recorded_put_handler};
     const httpd_uri_t edge_post = {.uri = "/api/edges", .method = HTTP_POST, .handler = edge_post_handler};
     const httpd_uri_t edge_delete = {.uri = "/api/edges/*", .method = HTTP_DELETE, .handler = edge_delete_handler};
     const httpd_uri_t forecast_solar_get = {.uri = "/api/forecast/solar", .method = HTTP_GET, .handler = forecast_solar_get_handler};
@@ -2739,6 +2825,7 @@ esp_err_t web_server_start(void)
     const httpd_uri_t test_rollup_hourly = {.uri = "/api/test/rollup-hourly", .method = HTTP_POST, .handler = test_rollup_hourly_handler};
     const httpd_uri_t test_consumption_forecast_compute = {.uri = "/api/test/consumption-forecast/compute", .method = HTTP_POST, .handler = test_consumption_forecast_compute_handler};
     const httpd_uri_t test_run_daily_job = {.uri = "/api/test/run-daily-job", .method = HTTP_POST, .handler = test_run_daily_job_handler};
+    const httpd_uri_t diagnostics_get = {.uri = "/api/diagnostics", .method = HTTP_GET, .handler = subscription_log_get_handler};
     const httpd_uri_t debug_files_list = {.uri = "/debug/files", .method = HTTP_GET, .handler = debug_files_list_handler};
     const httpd_uri_t debug_files_get = {.uri = "/debug/files/*", .method = HTTP_GET, .handler = debug_files_get_handler};
     const httpd_uri_t debug_ping6 = {.uri = "/debug/ping6", .method = HTTP_GET, .handler = debug_ping6_get_handler};
@@ -2772,6 +2859,7 @@ esp_err_t web_server_start(void)
     httpd_register_uri_handler(server, &topology_solar_put);
     httpd_register_uri_handler(server, &topology_tariff_put);
     httpd_register_uri_handler(server, &tariff_get);
+    httpd_register_uri_handler(server, &tariff_recorded_put);
     httpd_register_uri_handler(server, &edge_post);
     httpd_register_uri_handler(server, &edge_delete);
     httpd_register_uri_handler(server, &forecast_solar_get);
@@ -2794,6 +2882,7 @@ esp_err_t web_server_start(void)
     httpd_register_uri_handler(server, &test_rollup_hourly);
     httpd_register_uri_handler(server, &test_consumption_forecast_compute);
     httpd_register_uri_handler(server, &test_run_daily_job);
+    httpd_register_uri_handler(server, &diagnostics_get);
     httpd_register_uri_handler(server, &debug_files_list);
     httpd_register_uri_handler(server, &debug_files_get);
     httpd_register_uri_handler(server, &debug_ping6);

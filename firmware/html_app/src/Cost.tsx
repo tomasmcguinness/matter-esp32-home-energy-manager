@@ -5,7 +5,7 @@
 // shared across the loads by their share of consumption.
 
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
-import {
+import { providerWarning,
   type TariffDay, SLOT_MINUTES, currentSlot, fmtMoney, fmtRate, fmtUnitPrice, localDateString, slotPrice, useCostSlots, useLiveCost,
 } from './tariff'
 
@@ -315,6 +315,7 @@ export default function Cost() {
     )
   }
 
+  const warning = providerWarning(tariff)
   const { currency, priced } = live
   const consumption = live.consumption_w ?? 0
   const sources = live.sources_w ?? { grid: 0, solar: 0, battery: 0 }
@@ -337,6 +338,11 @@ export default function Cost() {
 
   return (
     <div className="mt-4" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {warning && (
+        <div role="status" style={{ padding: '10px 14px', background: '#fffbeb', border: '1px solid #fcd34d', borderRadius: 8, fontSize: 13, color: '#92400e' }}>
+          {warning}
+        </div>
+      )}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
         <Tile
           label="Running cost now"
