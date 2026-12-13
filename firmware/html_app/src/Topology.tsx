@@ -62,7 +62,9 @@ const OFF_FLOOR_W = 1
 // show "Off" while inside that band. Undefined power (no reading yet) => no status.
 function loadStatus(powerMw: number | undefined, standbyW: number): LoadStatus | undefined {
   if (powerMw === undefined) return undefined
-  const w = powerMw / 1000
+  // Magnitude: a node that feeds power back (e.g. a plug-in battery or micro-
+  // inverter on a circuit) reads negative but is running, not off.
+  const w = Math.abs(powerMw) / 1000
   if (standbyW <= 0) return w <= STANDBY_BAND_HALF_W * 2 ? 'off' : 'running'
   if (w < OFF_FLOOR_W) return 'off'
   return w <= standbyW + STANDBY_BAND_HALF_W ? 'standby' : 'running'
